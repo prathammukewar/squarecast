@@ -9,7 +9,7 @@ import { openCamera, FrameSource, FramePump, ScreenKeeper } from './camera.js';
 import { CornerEditor, drawGrid } from './corners.js';
 import { MiniBoard } from './board.js';
 import { games, settings, persist } from './store.js';
-import { analyzeOnLichess } from './lichess.js';
+import { analyzeOnLichess, analysisUrl } from './lichess.js';
 import { TestRecorder, recordingFiles } from './recorder.js';
 
 const $ = (id) => document.getElementById(id);
@@ -87,8 +87,12 @@ async function startSetup(useDemo) {
   overlay.replaceChildren();
   watchTrack();
   show('stage');
-  step('step-camera');
   screen.on();
+  if (S.demo) {
+    startDemo();
+    return;
+  }
+  step('step-camera');
   setupZoom();
   clearInterval(S.hintTimer);
   S.hintTimer = setInterval(lightHint, 1000);
@@ -224,6 +228,7 @@ function startWorker(fen = START_FEN) {
   S.worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
   S.worker.onmessage = onWorker;
   S.worker.onerror = (e) => toast(`Recognition stopped: ${e.message || 'error'}`, 5000);
+  S.calibrated = false;
   S.worker.postMessage({ type: 'init', corners: S.corners, width: S.source.width, height: S.source.height, fen });
   S.pump = new FramePump(S.source, S.worker, { fps: S.settings.fps });
   S.pump.start();
@@ -243,7 +248,20 @@ function toCheck() {
   startTestRecording();
 }
 
+// The demo skips setup: its corners are known, so it goes straight to
+// recording and starts playing once the starting position is checked.
+function startDemo() {
+  S.corners = S.demo.cornerFractions().map(([x, y]) => [x * S.source.width, y * S.source.height]);
+  S.game = { id: Date.now(), startedAt: Date.now(), headers: {}, sans: [], result: '*' };
+  startWorker();
+  startLive({ Event: 'Squarecast demo', White: 'Demo White', Black: 'Demo Black', Date: pgnDate() });
+  setStatus('calibrating');
+}
+
 function onCalibrated(mismatched) {
+  S.calibrated = true;
+  if (S.demo && !$('step-live').hidden) S.demo.play();
+  if ($('step-check').hidden || !S.checkGroup) return;
   const tint = new Array(64).fill('#2fbf71');
   for (const sq of mismatched) tint[sq] = '#e5484d';
   drawGrid(S.checkGroup, S.corners, { tint });
@@ -269,12 +287,15 @@ function toDetails() {
   if (!form.Date.value) form.Date.value = new Date().toISOString().slice(0, 10);
 }
 
-function startLive() {
-  const form = new FormData($('details'));
-  const headers = {};
-  for (const [k, v] of form.entries()) if (String(v).trim()) headers[k] = String(v).trim();
-  if (headers.Date) headers.Date = headers.Date.replace(/-/g, '.');
-  else headers.Date = pgnDate();
+function startLive(given) {
+  let headers = given;
+  if (!headers) {
+    headers = {};
+    const form = new FormData($('details'));
+    for (const [k, v] of form.entries()) if (String(v).trim()) headers[k] = String(v).trim();
+    if (headers.Date) headers.Date = headers.Date.replace(/-/g, '.');
+    else headers.Date = pgnDate();
+  }
   // Keep the id a test recording may already have started under.
   const id = S.game && !finished(S.game) ? S.game.id : Date.now();
   S.game = { id, startedAt: S.game?.startedAt || Date.now(), headers, sans: S.state?.sans || [], result: '*' };
@@ -290,8 +311,9 @@ function startLive() {
   renderGame();
   setStatus(S.state?.status || 'watching');
   $('rec-badge').hidden = !S.recorder;
+  $('demo-note').hidden = !S.demo;
   showBattery();
-  S.demo?.play();
+  if (S.calibrated) S.demo?.play();
 }
 
 function onWorker(e) {
@@ -588,18 +610,29 @@ async function copy(text) {
   }
 }
 
+// A link anyone can open: the moves on Lichess's analysis board, no
+// account or upload needed. (Copy PGN is there for the full record.)
 async function share(game) {
-  const text = pgnOf(game);
-  // Share as text: Chrome on Android refuses .pgn files.
+  const h = game.headers || {};
+  const who = `${h.White || 'White'} vs ${h.Black || 'Black'}`;
+  const moves = Math.ceil(game.sans.length / 2);
+  const result = finished(game) ? ` ${game.result}` : '';
+  const url = analysisUrl(game.sans);
+  const text = `${who}${result}, ${moves} move${moves === 1 ? '' : 's'}.`;
   if (navigator.share) {
     try {
-      await navigator.share({ title: 'Chess game', text });
+      await navigator.share({ title: who, text, url });
       return;
     } catch (err) {
       if (err && err.name === 'AbortError') return;
     }
   }
-  copy(text);
+  try {
+    await navigator.clipboard.writeText(`${text} ${url}`);
+    toast('Replay link copied');
+  } catch {
+    window.open(url, '_blank');
+  }
 }
 
 async function shareRecording(game) {

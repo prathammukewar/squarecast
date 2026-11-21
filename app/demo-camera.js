@@ -9,7 +9,8 @@ const DEMO_GAME = ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4', 'Nf6', 'O-O', '
 
 export class DemoCamera {
   constructor({ fps = 10, tilt = 25, moves = DEMO_GAME } = {}) {
-    this.scene = new Scene({ width: 960, height: 720, tilt, board: 'vinyl-green', noise: 3, blur: 1, seed: 5 });
+    // Small and unblurred so a phone can draw it on the main thread.
+    this.scene = new Scene({ width: 640, height: 480, tilt, board: 'vinyl-green', noise: 2, blur: 0, seed: 5 });
     this.timeline = buildTimeline(moves, { start: 0, think: [2, 3] });
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.scene.W;
@@ -26,9 +27,16 @@ export class DemoCamera {
   }
 
   start() {
+    let last = '';
     const draw = () => {
       const t = this.playFrom === null ? 0 : (performance.now() - this.playFrom) / 1000;
       const state = this.timeline.stateAt(Math.min(t, this.timeline.duration));
+      // Only redraw when a hand or a piece moved; most of the time the
+      // board is still and the last picture stands.
+      const key = state.hands.map((h) => `${h.x.toFixed(2)},${h.y.toFixed(2)},${h.z.toFixed(2)}`).join(';') +
+        '|' + state.pieces.map((p) => `${p.code}${p.x.toFixed(2)},${p.y.toFixed(2)},${(p.z || 0).toFixed(2)}`).join(';');
+      if (key === last) return;
+      last = key;
       const frame = this.scene.render(state);
       this.ctx.putImageData(new ImageData(frame.data, frame.width, frame.height), 0, 0);
     };
