@@ -229,6 +229,8 @@ function startWorker(fen = START_FEN) {
   S.worker.onmessage = onWorker;
   S.worker.onerror = (e) => toast(`Recognition stopped: ${e.message || 'error'}`, 5000);
   S.calibrated = false;
+  // A new game must not inherit the last one's checkmate.
+  S.autoResult = null;
   S.worker.postMessage({ type: 'init', corners: S.corners, width: S.source.width, height: S.source.height, fen });
   S.pump = new FramePump(S.source, S.worker, { fps: S.settings.fps });
   S.pump.start();
@@ -343,7 +345,13 @@ function handleEvent(ev) {
       // A mismatch alert goes away by itself once the board matches again.
       if (ev.state === 'watching' && S.alertKind === 'mismatch') hideAlert();
       break;
+    case 'undo':
+    case 'promotion-changed':
+      S.autoResult = null;
+      if (S.alertKind === 'gameover') hideAlert();
+      break;
     case 'commit':
+      S.autoResult = null;
       if (ev.how !== 'manual') flash(`Recorded ${ev.san.join(' ')}`);
       closeSheet();
       hideAlert();
@@ -543,7 +551,7 @@ function pgnOf(game) {
 }
 
 async function saveGame() {
-  if (!S.game) return;
+  if (!S.game || !S.game.sans.length) return;
   S.game.pgn = pgnOf(S.game);
   S.game.updatedAt = Date.now();
   try {
@@ -683,6 +691,11 @@ async function stopTestRecording(save = true) {
 }
 
 async function newGameSameSetup() {
+  if (S.demo) {
+    leaveStage();
+    startSetup(true);
+    return;
+  }
   S.game = { id: Date.now(), startedAt: Date.now(), headers: { ...S.game.headers, Date: pgnDate() }, sans: [], result: '*' };
   S.state = null;
   show('stage');

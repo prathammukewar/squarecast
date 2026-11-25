@@ -9,8 +9,9 @@ const DEMO_GAME = ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4', 'Nf6', 'O-O', '
 
 export class DemoCamera {
   constructor({ fps = 10, tilt = 25, moves = DEMO_GAME } = {}) {
-    // Small and unblurred so a phone can draw it on the main thread.
-    this.scene = new Scene({ width: 640, height: 480, tilt, board: 'vinyl-green', noise: 2, blur: 0, seed: 5 });
+    // Small, with no noise or blur, so a phone can set it up and draw it
+    // without freezing the page.
+    this.scene = new Scene({ width: 640, height: 480, tilt, board: 'vinyl-green', noise: 0, blur: 0, samples: 1, seed: 5 });
     this.timeline = buildTimeline(moves, { start: 0, think: [2, 3] });
     this.canvas = document.createElement('canvas');
     this.canvas.width = this.scene.W;

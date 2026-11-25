@@ -50,12 +50,14 @@ export class Scene {
     noise = 3,
     blur = 0,
     seed = 1,
+    samples = 4, // board color samples per pixel; 1 is rougher but quick to set up
   } = {}) {
     this.W = width;
     this.H = height;
     this.board = BOARDS[board];
     this.colors = PIECE_COLORS[pieces];
     this.noise = noise;
+    this.samples = samples === 1 ? [[0.5, 0.5]] : [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
     this.blur = blur;
     this.rand = mulberry32(seed);
     this.light = { gain: 1, gradient: 0.15, warmth: 0, ...light };
@@ -99,7 +101,7 @@ export class Scene {
     for (let py = 0; py < H; py++) {
       for (let px = 0; px < W; px++) {
         let r = 0, g = 0, bl = 0;
-        for (const [sx, sy] of [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]) {
+        for (const [sx, sy] of this.samples) {
           const u = (px + sx - cx) / f;
           const w = (py + sy - cy) / f;
           const dir = [fwd[0] + u * right[0] + w * down[0], fwd[1] + u * right[1] + w * down[1], fwd[2] + u * right[2] + w * down[2]];
@@ -120,9 +122,9 @@ export class Scene {
             const k = 1 + 0.05 * Math.sin(x * 3.1) * Math.sin(y * 2.7);
             col = b.table.map((c) => c * k);
           }
-          r += col[0] / 4;
-          g += col[1] / 4;
-          bl += col[2] / 4;
+          r += col[0] / this.samples.length;
+          g += col[1] / this.samples.length;
+          bl += col[2] / this.samples.length;
         }
         const k = (py * W + px) * 3;
         bg[k] = r;
@@ -134,6 +136,7 @@ export class Scene {
   }
 
   #makeNoise() {
+    if (!this.noise) return;
     // Long enough for a whole frame from a random starting point.
     const n = Math.max(1 << 20, Math.ceil(this.W * this.H * 3 * 1.5));
     this.noiseTable = new Float32Array(n);
@@ -162,7 +165,8 @@ export class Scene {
     const shadows = state.shadows || [];
     const out = new Uint8ClampedArray(W * H * 4);
     const shift = state.shift || [0, 0];
-    let ni = Math.floor(this.rand() * (this.noiseTable.length - W * H * 3 - 1));
+    const noise = this.noise ? this.noiseTable : null;
+    let ni = noise ? Math.floor(this.rand() * (noise.length - W * H * 3 - 1)) : 0;
     const src = this.blur ? boxBlur3(img, W, H, this.blur) : img;
     for (let py = 0; py < H; py++) {
       const sy = Math.min(H - 1, Math.max(0, Math.round(py - shift[1])));
@@ -176,9 +180,9 @@ export class Scene {
         }
         const i = (sy * W + sx) * 3;
         const o = (py * W + px) * 4;
-        out[o] = src[i] * k * (1 + light.warmth) + this.noise * this.noiseTable[ni++];
-        out[o + 1] = src[i + 1] * k + this.noise * this.noiseTable[ni++];
-        out[o + 2] = src[i + 2] * k * (1 - light.warmth) + this.noise * this.noiseTable[ni++];
+        out[o] = src[i] * k * (1 + light.warmth) + (noise ? this.noise * noise[ni++] : 0);
+        out[o + 1] = src[i + 1] * k + (noise ? this.noise * noise[ni++] : 0);
+        out[o + 2] = src[i + 2] * k * (1 - light.warmth) + (noise ? this.noise * noise[ni++] : 0);
         out[o + 3] = 255;
       }
     }

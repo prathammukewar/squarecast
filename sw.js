@@ -2,7 +2,7 @@
 // first opened, and served from the cache after that. Bump VERSION when
 // any file changes so phones pick up the new files.
 
-const VERSION = 'squarecast-2';
+const VERSION = 'squarecast-3';
 const FILES = [
   './',
   'index.html',

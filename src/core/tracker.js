@@ -326,7 +326,10 @@ export class Tracker {
       return [];
     }
     const m = this.chess.move({ from: last.from, to: last.to, promotion: piece });
-    return [{ type: 'promotion-changed', t, san: m.san }];
+    const events = [{ type: 'promotion-changed', t, san: m.san }];
+    // The new piece may give mate where the queen didn't, or the reverse.
+    this.#checkGameOver(t, events);
+    return events;
   }
 
   #checkGameOver(t, events) {
