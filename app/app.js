@@ -323,6 +323,17 @@ function startWorker(sans = []) {
   S.pump.start();
 }
 
+// The phone was moved too far to follow: set it up again and go on with
+// the same game.
+function markAgain() {
+  hideAlert();
+  closeSheet();
+  S.pump?.stop();
+  S.resume = { ...S.game, sans: S.state?.sans || S.game.sans };
+  stopTestRecording().catch(() => {});
+  toCorners();
+}
+
 // If recognition breaks down, start it again from the moves so far. The
 // next look at the board tells whether anything was missed.
 function recoverWorker(why) {
@@ -347,9 +358,9 @@ function toCheck() {
   $('to-details').disabled = true;
   $('recheck').textContent = 'Check again';
   $('recheck').onclick = toCheck;
-  $('check-title').textContent = S.resume ? 'Where you left off' : 'Starting position';
+  $('check-title').textContent = S.resume?.sans.length ? 'Where you left off' : 'Starting position';
   const n = S.resume ? S.resume.sans.length : 0;
-  $('check-text').textContent = S.resume
+  $('check-text').textContent = n
     ? `Put the pieces as they stood after ${Math.ceil(n / 2)}${n % 2 ? '.' : '...'} ${S.resume.sans[n - 1]} and keep hands off the board for a moment.`
     : 'Set up the pieces and keep hands off the board for a moment.';
   S.frame = { width: S.source.width, height: S.source.height };
@@ -526,6 +537,9 @@ function handleEvent(ev) {
     case 'newgame':
       onNewGame();
       break;
+    case 'moved':
+      onMoved(ev);
+      break;
     case 'mismatch':
       onMismatch(ev.squares);
       break;
@@ -544,7 +558,24 @@ function onMismatch(squares) {
     for (const sq of squares) tint[sq] = '#e5484d';
     drawGrid(S.liveGrid, S.corners, { tint });
   }
-  showAlert('The board doesn\'t match the record.', [['Fix the record', openFix], ['Dismiss', hideAlert]], 'mismatch');
+  showAlert('The board doesn\'t match the record.', [['Fix the record', openFix], ['Mark the corners again', markAgain], ['Dismiss', hideAlert]], 'mismatch');
+}
+
+// The recognizer moved the corners: it straightened the ones tapped at
+// setup, or followed a knock to the phone.
+function onMoved(ev) {
+  S.corners = ev.corners;
+  if (S.game?.live) S.game.corners = cornerFractions();
+  S.settings.corners = cornerFractions();
+  settings.set('corners', S.settings.corners).catch(() => {});
+  if (S.checkGroup && !$('step-check').hidden) drawGrid(S.checkGroup, S.corners);
+  if (S.liveGrid) drawGrid(S.liveGrid, S.corners);
+  if (ev.snapped) return;
+  if (ev.cut) banner('The phone moved, and part of the board is out of the picture. Move it back.');
+  else {
+    banner(null);
+    toast('The phone moved a little. The board was found again.', 3500);
+  }
 }
 
 // The pieces went back to their starting squares, so the last game is over

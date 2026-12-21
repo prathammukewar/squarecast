@@ -28,7 +28,7 @@ export async function runScenario(name, { fps = 10, verbose = false, video = nul
       if (sc.shadows) addLighting(state, t);
       // A phone on a stand shakes a little; a bump moves it for good.
       const shake = sc.jitter ? [(jr() - 0.5) * 2 * sc.jitter, (jr() - 0.5) * 2 * sc.jitter] : [0, 0];
-      const bump = sc.bumpAt && t > sc.bumpAt ? [7, 5] : [0, 0];
+      const bump = sc.bumpAt && t > sc.bumpAt ? sc.bump || [7, 5] : [0, 0];
       state.shift = [shake[0] + bump[0], shake[1] + bump[1]];
       const frame = scene.render(state);
       if (ff && !ff.stdin.write(Buffer.from(frame.data.buffer))) await new Promise((r) => ff.stdin.once('drain', r));

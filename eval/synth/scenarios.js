@@ -76,6 +76,12 @@ export const SCENARIOS = {
     scene: { tilt: 0, board: 'vinyl-green', seed: 11 },
     bumpAt: 25,
   },
+  'hard-bump': {
+    moves: SHORT,
+    scene: { tilt: 30, board: 'vinyl-brown', distance: 13, seed: 12 },
+    bumpAt: 25,
+    bump: [24, -17],
+  },
   'lamp-shadows': {
     moves: SHORT,
     scene: { tilt: 15, board: 'vinyl-brown', light: { gain: 0.8, gradient: 0.4, warmth: 0.08 }, noise: 4, seed: 8 },

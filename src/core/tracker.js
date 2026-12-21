@@ -86,6 +86,15 @@ export class Tracker {
     return this.question ? this.question.steps : 0;
   }
 
+  // The camera was knocked and the corners were found again. Pictures are
+  // kept as seen from straight above, so the old ones still hold.
+  moveTo(warp) {
+    this.warp = warp;
+    this.sight = null;
+    this.looked = null;
+    this.between = null;
+  }
+
   onMotion(t) {
     const events = [];
     this.waitingSince = null;

@@ -17,6 +17,7 @@ const FILES = [
   'app/recorder.js',
   'app/store.js',
   'app/worker.js',
+  'src/core/align.js',
   'src/core/classifier.js',
   'src/core/features.js',
   'src/core/homography.js',

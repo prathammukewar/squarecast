@@ -12,6 +12,7 @@
 import { Chess } from '../../src/vendor/chess.js';
 import { BoardWarp } from '../../src/core/warp.js';
 import { snapshot } from '../../src/core/features.js';
+import { straighten } from '../../src/core/align.js';
 import { Tracker } from '../../src/core/tracker.js';
 import { Scene, mulberry32 } from '../../src/demo/scene.js';
 import { piecesFromFen } from '../../src/demo/script.js';
@@ -109,10 +110,16 @@ export function playGame({ seed, plies = 60, alone = false, tilt, hard = false, 
   const tap = mulberry32(seed * 104729 + 7);
   const square = Math.hypot(...[0, 1].map((i) => scene.corners()[1][i] - scene.corners()[0][i])) / 8;
   const corners = scene.corners().map((c) => c.map((v) => v + (tap() - 0.5) * 2 * slop * square));
-  const warp = new BoardWarp({ corners, width: scene.W, height: scene.H });
-  const tracker = new Tracker(warp);
+  let warp = new BoardWarp({ corners, width: scene.W, height: scene.H });
   const placement = new Placement(rand, hard ? 0.17 : 0.09);
   const start = new Chess().fen();
+  if (slop) {
+    // The app straightens the corners on its first look.
+    const first = scene.render({ pieces: placement.place(start), hands: [], light: setup.light });
+    const fit = straighten(corners, { width: scene.W, height: scene.H }, (w) => snapshot(w, w.apply(first)));
+    if (fit && fit.far > 0.06 && fit.far < 0.9) warp = new BoardWarp({ corners: fit.corners, width: scene.W, height: scene.H });
+  }
+  const tracker = new Tracker(warp);
   const truth = game.map((m, i) => ({ san: m.san, done: (i + 1) * 10 }));
   const op = createOperator({ tracker, truth, alone, verbose });
   const still = (fen, t, checks) => {
