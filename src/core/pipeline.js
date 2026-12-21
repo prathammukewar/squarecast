@@ -9,10 +9,11 @@ import { Tracker } from './tracker.js';
 export class Pipeline {
   // corners: outer corners of the playing area in frame pixels, in the
   // order a1, h1, h8, a8.
-  constructor({ corners, width, height, fen, pxPerSquare = 20, motion = {}, tracker = {}, recheckMs = 1000 }) {
+  // moves: SANs already played, to pick a game up again.
+  constructor({ corners, width, height, fen, moves, pxPerSquare = 20, motion = {}, tracker = {}, recheckMs = 1000 }) {
     this.warp = new BoardWarp({ corners, width, height, pxPerSquare });
     this.motion = new MotionDetector(this.warp, motion);
-    this.tracker = new Tracker(this.warp, { fen, params: tracker });
+    this.tracker = new Tracker(this.warp, { fen, moves, params: tracker });
     this.recheckMs = recheckMs;
     this.lastCheck = -Infinity;
     this.wasMoving = false;

@@ -15,8 +15,12 @@ export const PIECE_COLORS = {
   wood: { w: [214, 184, 140], b: [58, 36, 24] },
 };
 
-// Radius profiles [height, radius] in square units.
-const PROFILES = {
+// Real heights in square units: a tournament set (95 mm king, 50 mm
+// pawn) on 57 mm squares.
+const HEIGHT = { P: 0.88, R: 0.97, N: 1.05, B: 1.3, Q: 1.5, K: 1.67 };
+
+// Radius profiles [height, radius], stretched to those heights.
+const SHAPES = {
   P: [[0, 0.27], [0.07, 0.27], [0.1, 0.19], [0.32, 0.11], [0.36, 0.15], [0.4, 0.12], [0.47, 0.13], [0.54, 0.06], [0.56, 0]],
   R: [[0, 0.3], [0.07, 0.3], [0.1, 0.22], [0.48, 0.19], [0.52, 0.24], [0.64, 0.24], [0.65, 0]],
   N: [[0, 0.3], [0.07, 0.3], [0.1, 0.22], [0.3, 0.16], [0.55, 0.2], [0.72, 0.13], [0.78, 0]],
@@ -24,6 +28,11 @@ const PROFILES = {
   Q: [[0, 0.32], [0.07, 0.32], [0.1, 0.23], [0.62, 0.12], [0.68, 0.18], [0.74, 0.12], [0.92, 0.2], [1.0, 0.1], [1.03, 0]],
   K: [[0, 0.32], [0.07, 0.32], [0.1, 0.23], [0.66, 0.13], [0.72, 0.19], [0.78, 0.13], [0.96, 0.18], [1.04, 0.07], [1.14, 0.05], [1.16, 0]],
 };
+
+const PROFILES = Object.fromEntries(Object.entries(SHAPES).map(([type, shape]) => {
+  const k = HEIGHT[type] / shape[shape.length - 1][0];
+  return [type, shape.map(([h, r]) => [h * k, r])];
+}));
 
 export function mulberry32(seed) {
   let a = seed >>> 0;
@@ -50,6 +59,7 @@ export class Scene {
     noise = 3,
     blur = 0,
     seed = 1,
+    shape = null, // { P: [height, width], ... } factors, for sets of other proportions
     samples = 4, // board color samples per pixel; 1 is rougher but quick to set up
   } = {}) {
     this.W = width;
@@ -57,6 +67,9 @@ export class Scene {
     this.board = BOARDS[board];
     this.colors = PIECE_COLORS[pieces];
     this.noise = noise;
+    this.profiles = shape
+      ? Object.fromEntries(Object.entries(PROFILES).map(([type, prof]) => [type, prof.map(([h, r]) => [h * shape[type][0], r * shape[type][1]])]))
+      : PROFILES;
     this.samples = samples === 1 ? [[0.5, 0.5]] : [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
     this.blur = blur;
     this.rand = mulberry32(seed);
@@ -195,7 +208,7 @@ export class Scene {
   }
 
   #drawPiece(img, p) {
-    const prof = PROFILES[p.code[1]];
+    const prof = this.profiles[p.code[1]];
     const base = this.colors[p.code[0]];
     const z0 = p.z || 0;
     const top = prof[prof.length - 1][0];

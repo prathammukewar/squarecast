@@ -2,6 +2,7 @@
 // two views of the board.
 
 import { boxBlur, gradient } from './warp.js';
+import { leaningOut } from './sight.js';
 
 // Per-pixel arrays of a snapshot (blurred color channels and edges).
 export const PIXEL_KEYS = ['Rb', 'Gb', 'Bb', 'E'];
@@ -44,6 +45,14 @@ export function snapshot(warp, view) {
   return { Rb, Gb, Bb, E, stats };
 }
 
+// The same picture k times as bright.
+export function brighten(snap, k) {
+  const times = (a) => a.map((x) => x * k);
+  const out = { stats: Object.fromEntries(Object.entries(snap.stats).map(([key, v]) => [key, times(v)])) };
+  for (const key of PIXEL_KEYS) out[key] = times(snap[key]);
+  return out;
+}
+
 // Mean of each color channel over a square's sample region.
 function channelMeans(warp, snap, sq) {
   const region = warp.regions[sq];
@@ -80,6 +89,11 @@ export function patternChange(warp, cur, ref, sq, curMeans, refMeans) {
 // channel. Where a square's pattern is unchanged, its own ratios are pure
 // lighting and we use them as they are. Where the pattern changed (a piece
 // moved) we borrow the median ratios of nearby unchanged squares.
+//
+// A plain wide piece can cover a square so evenly that the pattern looks
+// unchanged. Light doesn't tint one square and leave the next alone, or
+// halve it on its own, so a square that disagrees with those around it
+// about the light has changed.
 export function gainField(warp, cur, ref) {
   const ratio = [new Float32Array(64), new Float32Array(64), new Float32Array(64)];
   const steady = new Uint8Array(64);
@@ -89,6 +103,17 @@ export function gainField(warp, cur, ref) {
     for (let c = 0; c < 3; c++) ratio[c][sq] = cm[c] / rm[c];
     steady[sq] = patternChange(warp, cur, ref, sq, cm, rm) < 0.08 ? 1 : 0;
   }
+  const odd = [];
+  for (let sq = 0; sq < 64; sq++) {
+    if (!steady[sq]) continue;
+    const around = steadyNeighbors(sq, steady).filter((o) => o !== sq);
+    if (around.length < 3) continue;
+    const off = ratio.map((r) => Math.log(r[sq] / median(around.map((o) => r[o]))));
+    const tint = Math.max(...off) - Math.min(...off);
+    const level = Math.abs(off[0] + off[1] + off[2]) / 3;
+    if (tint > 0.12 || level > 0.45) odd.push(sq);
+  }
+  for (const sq of odd) steady[sq] = 0;
   const gains = [new Float32Array(64), new Float32Array(64), new Float32Array(64)];
   for (let sq = 0; sq < 64; sq++) {
     if (steady[sq]) {
@@ -180,11 +205,17 @@ export function compare(warp, cur, ref) {
     return !inFrame[x - 1] || !inFrame[x + 1] || !inFrame[x - C] || !inFrame[x + C];
   };
 
+  // From a low camera, pieces at the far side reach past the board edge.
+  // Where a square changed, that much is a piece, not an arm.
+  const lean = (warp.lean ??= leaningOut(warp, cell, C));
+  const piece = new Uint8Array(C * C);
+  for (let sq = 0; sq < 64; sq++) if (d[sq] > 8) for (const x of lean[sq]) piece[x] = 1;
+
   // Flood fill changed cells from the entry edge. A blob that comes in
   // from outside and covers a fair area of the margin is a body part, not
   // a chess piece.
   const seen = new Uint8Array(C * C);
-  const occluded = new Uint8Array(64);
+  const occluded = Uint8Array.from(warp.cutOff);
   const queue = [];
   for (let c = 0; c < C * C; c++) {
     if (!changed[c] || seen[c] || !entry(c)) continue;
@@ -210,8 +241,9 @@ export function compare(warp, cur, ref) {
     }
     // An arm is wide where it crosses into the picture. The top of a tall
     // piece leaning past the board edge (angled camera) is narrow.
-    const outsideArea = members.filter((x) => outsideCell[x]).length * cell * cell;
-    const edgeCells = members.filter(entry).length;
+    const arm = members.filter((x) => !piece[x]);
+    const outsideArea = arm.filter((x) => outsideCell[x]).length * cell * cell;
+    const edgeCells = arm.filter(entry).length;
     if (outsideArea < 0.6 * S * S || edgeCells * cell < 0.75 * S) continue;
     const perSquare = new Map();
     for (const x of members) {

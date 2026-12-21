@@ -31,6 +31,8 @@ export class OccupancyModel {
   }
 
   // snap: snapshot of the board in a known position; occ: its occupancy.
+  // Returns the squares that don't look the way the position says, and
+  // whether the light and dark pieces seem to be on each other's side.
   calibrate(snap, occ) {
     this.empty = new Array(64);
     for (let sq = 0; sq < 64; sq++) {
@@ -45,6 +47,46 @@ export class OccupancyModel {
       samples[isLight(sq) ? 1 : 0][occ[sq]].push(this.#features(snap, sq, gains[sq]));
     }
     this.classes = samples.map((byOcc) => byOcc.map(fitClass));
+    return this.#checkSetup(snap, occ);
+  }
+
+  // The model has just been fitted to this very picture, so asking it
+  // about the picture proves little. Instead every square is judged by a
+  // model that never saw it, against empty squares other than itself.
+  #checkSetup(snap, occ) {
+    const own = this.empty;
+    const f = [];
+    for (let sq = 0; sq < 64; sq++) {
+      const near = [];
+      for (let o = 0; o < 64; o++) {
+        if (o === sq || occ[o] !== EMPTY || isLight(o) !== isLight(sq)) continue;
+        near.push([Math.hypot((o & 7) - (sq & 7), (o >> 3) - (sq >> 3)), o]);
+      }
+      near.sort((a, b) => a[0] - b[0]);
+      const refs = near.slice(0, 4).map(([, o]) => raw(snap, o));
+      this.empty = own.slice();
+      if (refs.length) this.empty[sq] = refs[0].map((_, i) => median(refs.map((r) => r[i])));
+      f.push(this.#features(snap, sq, 1));
+    }
+    this.empty = own;
+    const mismatched = [];
+    for (let sq = 0; sq < 64; sq++) {
+      const ll = [EMPTY, WHITE, BLACK].map((c) => {
+        const peers = [];
+        for (let o = 0; o < 64; o++) if (o !== sq && occ[o] === c && isLight(o) === isLight(sq)) peers.push(f[o]);
+        return peers.length >= 2 ? logLikelihood(f[sq], fitClass(peers)) : -Infinity;
+      });
+      const top = Math.max(...ll);
+      if (top > -Infinity && ll[occ[sq]] > -Infinity && ll[occ[sq]] < top - 1) mismatched.push(sq);
+    }
+    const lift = (c) => {
+      const v = [];
+      for (let sq = 0; sq < 64; sq++) if (occ[sq] === c) v.push(f[sq][0]);
+      return v.length ? median(v) : null;
+    };
+    const w = lift(WHITE);
+    const b = lift(BLACK);
+    return { mismatched, swapped: w !== null && b !== null && w < b - 10 };
   }
 
   // Empty appearance for a square that wasn't empty at calibration: the

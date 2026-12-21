@@ -1,8 +1,8 @@
 // Keeps the game record in step with the board.
 //
-// Each time the board goes still we compare it with the picture taken
-// when the last move was recorded, and score every candidate
-// explanation. Then one of three things happens:
+// Each time the board goes still we compare it with the last picture we
+// understood, and score every candidate explanation. Then one of three
+// things happens:
 //   commit: one candidate clearly beats the rest, so record it;
 //   ask: a few candidates are close, so show them and let a person tap;
 //   wait: the board is part way through something (a captured piece
@@ -10,216 +10,379 @@
 //         its rook), so do nothing yet.
 // Recording a wrong move is the one thing we must never do. Asking is
 // always better than guessing.
+//
+// An open question doesn't stop the recording. Nobody may be near the
+// phone, so each possible answer is followed as a line of its own, later
+// moves rule lines out, and whatever is left waits for a tap.
 
-import { newGame, singleMoves, movePairs, takeback, replacements } from './moves.js';
-import { compare, PIXEL_KEYS } from './features.js';
+import { Chess } from '../vendor/chess.js';
+import {
+  newGame, layoutOf, layoutKeeping, noMove, singleMoves, movePairs, takeback, replacements, startAgain, maybeCastling, SAME, CHANGED,
+} from './moves.js';
+import { compare, brighten, median, PIXEL_KEYS } from './features.js';
 import { OccupancyModel, bestClass } from './classifier.js';
-import { changeEvidence, rank, strayChanges, DEFAULTS } from './score.js';
-import { occupancyOf } from './squares.js';
-import { SAME, CHANGED } from './moves.js';
+import { changeEvidence, rank, scoreCandidate, DEFAULTS } from './score.js';
+import { Sight, Evidence } from './sight.js';
+import { occupancyOf, squareIndex, isLight, EMPTY } from './squares.js';
 
 export const TRACKER_DEFAULTS = {
   commitMargin: 6, // log-likelihood lead needed to record a move unasked
   pairMargin: 10, // stricter lead for two moves at once
   askWindow: 6, // candidates this close to the best are offered
   maxOptions: 3,
+  lineWindow: 12, // lines this far behind the best are dropped
+  maxLines: 10,
   absorbAfterMs: 1000, // changes that keep every square's occupancy are accepted as adjustments
   nudgeAskAfterMs: 1000, // a move that fits apart from nudged pieces becomes a question
+  castlingHoldMs: 3000, // a rook beside its king may be castling half done
   askAfterMs: 6000, // a board that stays part way through something becomes a question
   mismatchAfterMs: 12000, // total time the board has disagreed with the record
+  unsureChange: -2, // a square this close to "changed" keeps its old picture
+  ordinary: 180, // how bright a bare light square should be
+  brightest: 3,
+  keepPictures: 6, // earlier pictures kept, so an undo has one to go back to
   pairs: true,
 };
 
+const START = new Chess().fen();
+
 export class Tracker {
-  constructor(warp, { fen, params } = {}) {
+  constructor(warp, { fen, moves, params } = {}) {
     this.warp = warp;
     this.chess = newGame(fen);
+    for (const m of moves || []) this.chess.move(m);
+    this.standard = !fen || fen === START;
     this.params = { ...DEFAULTS, ...TRACKER_DEFAULTS, ...params };
     this.model = new OccupancyModel();
-    this.ref = null; // snapshot of the board when the last move was recorded
+    this.ref = null; // the last picture we understood
+    this.seen = null; // what stands on the board in that picture
+    this.past = []; // { ply, ref, seen } after recent moves
+    this.exposure = 1;
     this.lastSnap = null;
+    this.looked = null; // the last look, while waiting for the board to make sense
     this.state = 'calibrating';
-    this.pending = null; // the open question, if any
+    this.question = null;
     this.dismissed = null;
     this.waitingSince = null;
     this.unexplainedSince = null;
     this.mismatchShown = false;
+    this.undone = null; // a move just undone by hand: don't record it again unasked
+    this.byHand = false; // the record was changed by hand since the last picture
+    this.over = false;
     this.nextAskId = 1;
-    // After a manual change to the record we don't trust the board picture
-    // until the board is seen to match the record again.
-    this.needsBaseline = false;
   }
 
   get calibrated() {
     return this.ref !== null;
   }
 
+  get pending() {
+    return this.question;
+  }
+
+  // Moves seen since the question was asked, waiting on its answer.
+  get movesWaiting() {
+    return this.question ? this.question.steps : 0;
+  }
+
   onMotion(t) {
     const events = [];
     this.waitingSince = null;
     this.dismissed = null;
-    if (this.calibrated && !this.pending) this.#setState('busy', t, events);
+    if (this.calibrated && !this.question) this.#setState('busy', t, events);
     return events;
   }
 
   onStill(snap, t, lastMotion) {
     const events = [];
+    if (!this.calibrated) this.exposure = this.#exposureFor(snap);
+    if (this.exposure > 1) snap = brighten(snap, this.exposure);
     this.lastSnap = snap;
-    if (!this.calibrated) {
-      this.#calibrate(snap, t, events);
-      return events;
-    }
-    if (this.pending) return events;
-    if (this.needsBaseline) {
-      this.#rebaseline(snap, t, events);
-      return events;
-    }
-    const obs = this.#observe(snap);
-    const stray = strayChanges(obs, this.params);
-    if (!stray.length) {
-      // Nothing moved. Follow slow lighting changes on the visible squares.
-      this.ref = mergeSnapshot(this.warp, snap, this.ref, obs.occluded);
-      this.waitingSince = null;
-      this.unexplainedSince = null;
-      this.mismatchShown = false;
-      this.#setState('watching', t, events);
-      return events;
-    }
-    this.#decide(snap, obs, stray, t, lastMotion, events);
+    if (!this.calibrated) this.#calibrate(snap, t, events);
+    else if (this.question) this.#follow(snap, t, lastMotion, events);
+    else this.#decide(snap, t, lastMotion, events);
     return events;
   }
 
-  #calibrate(snap, t, events) {
+  // In a dim room every difference shrinks with the light, and so does a
+  // move. Bring the picture up to ordinary brightness, so that "a big
+  // change" means the same thing everywhere.
+  #exposureFor(snap) {
+    const { ordinary, brightest } = this.params;
+    const bare = [];
     const occ = occupancyOf(this.chess);
-    this.model.calibrate(snap, occ);
-    this.ref = snap;
-    const ll = this.model.classify(snap, occ);
-    const mismatched = [];
-    for (let sq = 0; sq < 64; sq++) if (bestClass(ll, sq) !== occ[sq]) mismatched.push(sq);
-    events.push({ type: 'calibrated', t, mismatched });
+    for (let sq = 0; sq < 64; sq++) if (occ[sq] === EMPTY && isLight(sq)) bare.push(snap.stats.Y[sq]);
+    return bare.length ? Math.min(brightest, Math.max(1, ordinary / Math.max(1, median(bare)))) : 1;
+  }
+
+  #calibrate(snap, t, events) {
+    this.seen = layoutOf(this.chess);
+    const check = this.model.calibrate(snap, this.seen.occ);
+    this.#accept(snap, null);
+    events.push({ type: 'calibrated', t, mismatched: check.mismatched, swapped: check.swapped });
     this.#setState('watching', t, events);
   }
 
-  // Accept the board as the new reference only if every square shows what
-  // the record says (empty, light or dark). Otherwise keep saying so.
-  #rebaseline(snap, t, events) {
-    const occ = occupancyOf(this.chess);
-    const ll = this.model.classify(snap, occ);
-    const off = [];
-    for (let sq = 0; sq < 64; sq++) if (bestClass(ll, sq) !== occ[sq] && ll[sq * 3 + occ[sq]] < -2) off.push(sq);
-    if (!off.length) {
-      this.ref = snap;
-      this.needsBaseline = false;
-      this.unexplainedSince = null;
-      this.mismatchShown = false;
-      this.#setState('watching', t, events);
-      return;
-    }
-    if (this.unexplainedSince === null) this.unexplainedSince = t;
-    this.#setState('waiting', t, events);
-    if (!this.mismatchShown && t - this.unexplainedSince >= this.params.absorbAfterMs) {
-      this.mismatchShown = true;
-      events.push({ type: 'mismatch', t, squares: off });
-    }
-  }
-
-  #observe(snap) {
-    const cmp = compare(this.warp, snap, this.ref);
+  // Evidence for what changed since picture `ref`, which showed `seen`.
+  #observe(snap, ref = this.ref, seen = this.seen) {
+    const cmp = compare(this.warp, snap, ref);
     const { llr, noise } = changeEvidence(cmp.d, cmp.occluded, this.params);
-    const beforeOcc = occupancyOf(this.chess);
     const trusted = new Uint8Array(64);
     for (let sq = 0; sq < 64; sq++) trusted[sq] = !cmp.occluded[sq] && llr[sq] < 0 ? 1 : 0;
-    const occ = this.model.classify(snap, beforeOcc, trusted);
-    return { llr, noise, occluded: cmp.occluded, occ, beforeOcc, d: cmp.d, spill: this.warp.spill };
+    const occ = this.model.classify(snap, seen.occ, trusted);
+    const obs = { llr, noise, occluded: cmp.occluded, occ, d: cmp.d };
+    return this.#judgedFrom(obs, { ref, seen, snap, gains: cmp.gains });
   }
 
-  // Candidate lists depend only on the position, so keep them while we
-  // wait in the same position.
+  // What the camera should see takes a few milliseconds to set up, and
+  // most looks at the board find nothing changed, so only do it if asked.
+  #judgedFrom(obs, picture) {
+    const { ref, seen, snap, gains } = picture;
+    this.sight ??= new Sight(this.warp);
+    const { sight } = this;
+    let evidence = null;
+    return {
+      ...obs,
+      picture,
+      beforeOcc: seen.occ,
+      before: seen.pieces,
+      get sight() {
+        evidence ??= new Evidence(sight, ref, seen, snap, gains, obs.occluded);
+        return evidence;
+      },
+    };
+  }
+
+  // This picture shows the record: compare against it from now on. Squares
+  // that are covered keep their old pixels, and so do squares that nearly
+  // count as changed, so a faint move isn't quietly absorbed.
+  #accept(snap, obs) {
+    this.looked = null;
+    const old = this.seen;
+    let keep = null;
+    if (obs) {
+      keep = new Uint8Array(64);
+      for (let sq = 0; sq < 64; sq++) keep[sq] = obs.occluded[sq] || (obs.unsure && obs.unsure[sq]) ? 1 : 0;
+    }
+    this.ref = mergeSnapshot(this.warp, snap, this.ref, keep);
+    this.seen = layoutKeeping(this.chess, keep, old);
+    this.#remember();
+    this.waitingSince = null;
+    this.unexplainedSince = null;
+    this.mismatchShown = false;
+    this.byHand = false;
+  }
+
+  #remember() {
+    const ply = this.chess.history().length;
+    this.past = this.past.filter((p) => p.ply < ply);
+    this.past.push({ ply, ref: this.ref, seen: this.seen });
+    if (this.past.length > this.params.keepPictures) this.past.shift();
+  }
+
+  // Candidate lists depend only on the position and on what the picture
+  // showed, so keep them while we wait.
   #candidates(kind) {
-    const fen = this.chess.fen() + ' ' + this.chess.history().length;
-    if (!this.cache || this.cache.fen !== fen) this.cache = { fen };
+    const key = this.chess.fen() + ' ' + this.chess.history().length;
+    if (!this.cache || this.cache.key !== key || this.cache.seen !== this.seen) this.cache = { key, seen: this.seen };
     const c = this.cache;
-    if (kind === 'singles') c.singles ??= singleMoves(this.chess);
-    if (kind === 'extras') c.extras ??= [takeback(this.chess), ...replacements(this.chess)].filter(Boolean);
-    if (kind === 'pairs') c.pairs ??= movePairs(this.chess);
+    const { chess, seen } = this;
+    if (kind === 'none') c.none ??= noMove(chess, seen);
+    if (kind === 'singles') c.singles ??= singleMoves(chess, seen);
+    if (kind === 'extras') c.extras ??= [takeback(chess, seen), ...replacements(chess, seen)].filter(Boolean);
+    if (kind === 'pairs') c.pairs ??= movePairs(chess, seen);
     return c[kind];
   }
 
-  #decide(snap, obs, stray, t, lastMotion, events) {
+  // The best explanation of a picture from the record, if there is one:
+  // { commit } when it is clear, { ask, reason } when it is close.
+  #explain(obs, nothing) {
     const p = this.params;
     const singles = rank(this.#candidates('singles'), obs, p);
     const extras = rank(this.#candidates('extras'), obs, p);
     const best = singles[0];
-    const rivalLead = (winner, pools) => {
-      let top = -Infinity;
-      for (const pool of pools) {
-        for (const r of pool) if (r !== winner) top = Math.max(top, r.score, r.optimistic);
-      }
+    const lead = (winner, pools) => {
+      let top = Math.max(nothing.score, nothing.optimistic);
+      for (const pool of pools) for (const r of pool) if (r !== winner) top = Math.max(top, r.score, r.optimistic);
       return winner.score - top;
     };
-
-    if (best && best.fits) {
-      if (rivalLead(best, [singles, extras]) >= p.commitMargin) {
-        this.#commit(best, snap, obs, t, lastMotion, events);
-        return;
+    const found = { singles, extras };
+    // Other explanations nothing speaks against. While one exists, a clear
+    // lead isn't enough. Faint squares can also hide a whole extra move,
+    // so then the pairs are looked at too.
+    const others = (winner, pools) => pools.flat().filter((r) => r !== winner && r.possible && r.score > winner.score - p.clearLead && !sameEnd(r.cand, winner.cand));
+    const faint = (winner) => {
+      for (let sq = 0; sq < 64; sq++) {
+        if (obs.llr[sq] > p.doubt && obs.llr[sq] <= p.strayChange && !obs.occluded[sq] && winner.cand.states[sq] === SAME) return true;
       }
-      if (this.#ask('close', pickOptions([...singles, ...extras], best, p), snap, obs, t, events)) return;
+      return false;
+    };
+    if (best && best.fits) {
+      if (uci(best.cand.moves[0]) === this.undone) return { ...found, ask: singles.slice(0, p.maxOptions), reason: 'close' };
+      const pools = [singles, extras];
+      if (p.pairs && faint(best)) pools.push(rank(this.#candidates('pairs'), obs, p));
+      const doubts = others(best, pools);
+      if (!doubts.length && witnessed(best) && lead(best, pools) >= p.commitMargin) return { ...found, commit: best };
+      if (doubts.length) return { ...found, ask: [best, ...doubts.sort((a, b) => b.score - a.score)], reason: 'close' };
+      return { ...found, ask: pickOptions(pools.flat(), best, p), reason: 'close' };
     }
-
-    const bestExtra = extras[0];
-    if (bestExtra && bestExtra.fits) {
-      const options = [bestExtra, ...singles.filter((s) => s.fits)].slice(0, p.maxOptions);
-      if (this.#ask(bestExtra.cand.kind, options, snap, obs, t, events)) return;
+    if (extras[0] && extras[0].fits) {
+      const options = [extras[0], ...singles.filter((s) => s.fits)].slice(0, p.maxOptions);
+      return { ...found, ask: options, reason: extras[0].cand.kind };
     }
-
     if (p.pairs) {
       const pairs = rank(this.#candidates('pairs'), obs, p);
       const bp = pairs[0];
       if (bp && bp.fits) {
-        if (rivalLead(bp, [pairs, singles, extras]) >= p.pairMargin) {
-          this.#commit(bp, snap, obs, t, lastMotion, events);
-          return;
-        }
-        if (this.#ask('close', pickOptions([...pairs, ...singles], bp, p), snap, obs, t, events)) return;
+        const doubts = others(bp, [pairs, singles, extras]);
+        if (!doubts.length && uci(bp.cand.moves[0]) !== this.undone && witnessed(bp) && lead(bp, [pairs, singles, extras]) >= p.pairMargin) return { ...found, commit: bp };
+        if (doubts.length) return { ...found, ask: [bp, ...doubts.sort((a, b) => b.score - a.score)], reason: 'close' };
+        return { ...found, ask: pickOptions([...pairs, ...singles], bp, p), reason: 'close' };
       }
     }
+    return found;
+  }
 
-    // Part way through something. Wait, but not forever.
+  // No square plainly changed, but some nearly did. Before calling that
+  // nothing, see if a legal move predicts just those faint changes: a
+  // light piece on a light square in a dim room is easy to miss.
+  #faintMove(obs) {
+    const p = this.params;
+    if (!obs.llr.some((x, sq) => x > p.unsureChange && !obs.occluded[sq])) return false;
+    const best = rank(this.#candidates('singles'), obs, p)[0];
+    return Boolean(best && best.fits && witnessed(best) && best.score >= p.commitMargin);
+  }
+
+  // While we wait for a board to make sense we look about once a second,
+  // and mostly see the same thing again. Then the last answer still holds.
+  #sameView(snap, last) {
+    if (!last || last.ref !== this.ref || last.seen !== this.seen || last.fen !== this.chess.fen()) return false;
+    const { llr, occluded } = this.#observe(snap, last.snap, this.seen);
+    for (let sq = 0; sq < 64; sq++) {
+      if (llr[sq] > this.params.unsureChange || (occluded[sq] && !this.warp.cutOff[sq])) return false;
+    }
+    return true;
+  }
+
+  #decide(snap, t, lastMotion, events) {
+    const p = this.params;
+    if (!this.#sameView(snap, this.looked)) {
+      this.looked = { snap, ref: this.ref, seen: this.seen, fen: this.chess.fen(), obs: this.#observe(snap), found: null };
+    }
+    const look = this.looked;
+    const { obs } = look;
+    snap = look.snap;
+    const nothing = scoreCandidate(this.#candidates('none'), obs, p);
+    if (nothing.fits && !this.#faintMove(obs)) {
+      // Nothing moved. Follow slow lighting changes on the squares that
+      // are plainly the same.
+      obs.unsure = obs.llr.map((x, sq) => (nothing.cand.states[sq] === SAME && x > p.unsureChange ? 1 : 0));
+      this.#accept(snap, obs);
+      this.undone = null;
+      this.#setState('watching', t, events);
+      return;
+    }
     if (this.waitingSince === null) this.waitingSince = t;
     if (this.unexplainedSince === null) this.unexplainedSince = t;
     const waited = t - this.waitingSince;
+
+    if (this.#newGame(snap, obs, t, events)) return;
+    if (this.over) {
+      // The game has ended; hands clearing the board mean nothing now.
+      const back = rank([takeback(this.chess, this.seen)].filter(Boolean), obs, p)[0];
+      if (back && back.fits) this.#ask('takeback', [back], snap, obs, t, events);
+      return;
+    }
+
+    const found = (look.found ??= this.#explain(obs, nothing));
+    if (found.commit) {
+      const { moves } = found.commit.cand;
+      if (waited < p.castlingHoldMs && moves.length === 1 && maybeCastling(this.chess, moves[0])) {
+        this.#setState('waiting', t, events);
+        return;
+      }
+      this.#commit(found.commit, snap, obs, t, lastMotion, events);
+      return;
+    }
+    if (found.ask && this.#ask(found.reason, found.ask, snap, obs, t, events)) return;
+
+    // Part way through something. Wait, but not forever.
+    const { singles, extras } = found;
+    const best = singles[0];
     this.#setState('waiting', t, events);
 
     // A piece nudged or straightened in place: every changed square still
-    // looks like what the record says is there.
-    const keepsOccupancy = stray.every((sq) => bestClass(obs.occ, sq) === obs.beforeOcc[sq]);
-    if (keepsOccupancy && waited >= p.absorbAfterMs) {
-      this.ref = mergeSnapshot(this.warp, snap, this.ref, obs.occluded);
-      this.waitingSince = null;
-      this.unexplainedSince = null;
+    // looks like what the record says is there, and no legal move is a
+    // better account of it.
+    const plausible = best && best.score >= p.commitMargin;
+    const looksLike = (squares, occ) => squares.every((sq) => bestClass(obs.occ, sq) === occ[sq]);
+    if (!plausible && !nothing.missing.length && looksLike(nothing.stray, nothing.cand.afterOcc) && waited >= p.absorbAfterMs) {
+      this.#accept(snap, obs);
       this.#setState('watching', t, events);
+      return;
+    }
+    // After a correction by hand the old picture may be no use (the camera
+    // was bumped, say). Then it is enough that all 64 squares look right.
+    if (this.byHand) {
+      const off = this.#disagreements(snap, occupancyOf(this.chess));
+      if (!off.length) {
+        this.#accept(snap, null);
+        this.#setState('watching', t, events);
+        return;
+      }
+      if (waited >= p.absorbAfterMs) this.#mismatch(off, t, events);
       return;
     }
     // A move that explains everything except squares whose pieces only
     // look nudged. Probably right, but ask rather than assume.
-    const nudged = (s) => s.missing.length === 0 && s.hidden.length === 0 && s.stray.length > 0 &&
-      s.stray.every((sq) => bestClass(obs.occ, sq) === s.cand.afterOcc[sq]);
-    if (waited >= p.nudgeAskAfterMs && best && nudged(best)) {
+    const nudged = best && !best.missing.length && !best.hidden.length && best.stray.length > 0 &&
+      looksLike(best.stray, best.cand.afterOcc);
+    if (nudged && waited >= p.nudgeAskAfterMs) {
+      best.nudged = true;
       if (this.#ask('close', pickOptions([...singles, ...extras], best, p), snap, obs, t, events)) return;
     }
     if (waited >= p.askAfterMs) {
       const near = singles.filter((s) => s.missing.length <= 2 && s.stray.length <= 1 && s.score > 0);
-      if (near.length && this.#ask('partial', near.slice(0, p.maxOptions), snap, obs, t, events)) return;
+      if (near.length && this.#ask('partial', near, snap, obs, t, events)) return;
     }
-    if (t - this.unexplainedSince >= p.mismatchAfterMs && !this.mismatchShown) {
-      this.mismatchShown = true;
-      events.push({ type: 'mismatch', t, squares: stray });
-    }
+    if (t - this.unexplainedSince >= p.mismatchAfterMs) this.#mismatch(nothing.stray, t, events);
+  }
+
+  #mismatch(squares, t, events) {
+    if (this.mismatchShown) return;
+    this.mismatchShown = true;
+    events.push({ type: 'mismatch', t, squares });
+  }
+
+  // Squares that clearly don't show what `occ` says.
+  #disagreements(snap, occ) {
+    const ll = this.model.classify(snap, occ);
+    const off = [];
+    for (let sq = 0; sq < 64; sq++) if (bestClass(ll, sq) !== occ[sq] && ll[sq * 3 + occ[sq]] < -2) off.push(sq);
+    return off;
+  }
+
+  // The pieces are back on their starting squares: the next game begins.
+  #newGame(snap, obs, t, events) {
+    if (!this.standard || this.chess.history().length < 4) return false;
+    const again = scoreCandidate(startAgain(this.seen), obs, this.params);
+    if (!again.fits) return false;
+    const next = newGame();
+    if (this.#disagreements(snap, occupancyOf(next)).length) return false;
+    this.question = null;
+    this.chess = next;
+    this.over = false;
+    this.undone = null;
+    this.past = [];
+    this.#accept(snap, null);
+    events.push({ type: 'newgame', t });
+    this.#setState('watching', t, events);
+    return true;
   }
 
   #commit(scored, snap, obs, t, lastMotion, events, how = 'auto') {
-    for (const m of scored.cand.moves) this.chess.move({ from: m.from, to: m.to, promotion: m.promotion });
-    this.#afterRecord(snap, obs, scored.cand.states);
+    for (const m of scored.cand.moves) this.chess.move(plain(m));
+    this.#recorded(snap, obs, scored.cand.states);
     events.push({
       type: 'commit',
       t,
@@ -229,103 +392,266 @@ export class Tracker {
       uci: scored.cand.moves.map(uci),
       latency: lastMotion == null ? null : t - lastMotion,
     });
-    for (const m of scored.cand.moves) {
-      if (m.promotion) events.push({ type: 'promotion', t, san: m.san });
-    }
+    this.#afterMoves(scored.cand.moves, t, events);
+  }
+
+  #afterMoves(moves, t, events) {
+    const last = moves[moves.length - 1];
+    if (last && last.promotion) events.push({ type: 'promotion', t, san: last.san });
     this.#checkGameOver(t, events);
     this.#setState('watching', t, events);
   }
 
-  #afterRecord(snap, obs, states) {
+  #recorded(snap, obs, states) {
     const trusted = new Uint8Array(64);
     for (let sq = 0; sq < 64; sq++) {
       if (obs.occluded[sq]) continue;
       const s = states ? states[sq] : SAME;
       trusted[sq] = (s === SAME && obs.llr[sq] < 0) || s === CHANGED ? 1 : 0;
     }
-    this.ref = mergeSnapshot(this.warp, snap, this.ref, obs.occluded);
-    this.model.refresh(snap, occupancyOf(this.chess), trusted);
-    this.waitingSince = null;
-    this.unexplainedSince = null;
-    this.mismatchShown = false;
-    this.pending = null;
+    this.undone = null;
+    this.#accept(snap, { occluded: obs.occluded });
+    this.model.refresh(snap, this.seen.occ, trusted);
   }
 
-  // Returns false when there was nothing new to ask.
-  #ask(reason, options, snap, obs, t, events) {
-    if (!options.length) return false;
+  // Open a question. Returns false when there was nothing new to ask.
+  #ask(reason, scored, snap, obs, t, events) {
+    const p = this.params;
+    if (!scored.length) return false;
+    const top = scored[0].score;
+    const worth = scored.filter((s) => s.score >= top - p.lineWindow || s.fits || s.possible);
+    const kept = worth.slice(0, p.maxLines);
+    const shown = kept.slice(0, p.maxOptions);
     // Same question regardless of the order the options came out in.
-    const sig = reason + ':' + options.map((o) => o.cand.kind + ' ' + o.cand.san.join(' ')).sort().join('|');
+    const sig = reason + ':' + shown.map((o) => o.cand.kind + ' ' + o.cand.san.join(' ')).sort().join('|');
     if (this.dismissed === sig) return false;
-    this.pending = { id: this.nextAskId++, reason, options, sig, snap, obs, t };
+    const picture = { ref: mergeSnapshot(this.warp, snap, this.ref, obs.occluded), keep: obs.occluded };
+    this.question = {
+      id: this.nextAskId++,
+      reason,
+      sig,
+      lines: kept.map((s, i) => this.#lineFrom(s, i, obs.occluded)),
+      first: picture.ref, // the board when the question came up
+      ref: picture.ref, // the board after the last move we followed
+      steps: 0,
+      // Only settle without a tap if the lines are every explanation there
+      // is. If evidence was missing, the truth may not be among them.
+      firm: reason !== 'partial' && worth.length <= p.maxLines && kept.every((s) => s.fits || s.nudged || s.possible),
+      stuckSince: null,
+    };
+    this.question.starts = this.question.lines;
     events.push({
       type: 'ask',
       t,
-      id: this.pending.id,
+      id: this.question.id,
       reason,
-      options: options.map((o) => ({ kind: o.cand.kind, san: o.cand.san, uci: o.cand.moves.map(uci) })),
+      options: shown.map((o) => ({ kind: o.cand.kind, san: o.cand.san, uci: o.cand.moves.map(uci) })),
     });
     this.#setState('asking', t, events);
     return true;
   }
 
+  // One possible continuation of the record: take back `back` plies, then
+  // play `moves`. `choice` is the answer it came from.
+  #lineFrom(scored, choice, covered) {
+    const c = new Chess(this.chess.fen());
+    const { kind, moves } = scored.cand;
+    const back = kind === 'takeback' || kind === 'replace' ? 1 : 0;
+    if (back) {
+      const last = this.chess.undo();
+      c.load(this.chess.fen());
+      this.chess.move(plain(last));
+    }
+    const played = kind === 'takeback' ? [] : moves;
+    for (const m of played) c.move(plain(m));
+    return { choice, back, moves: played, fen: c.fen(), seen: layoutKeeping(c, covered, this.seen), score: scored.score };
+  }
+
+  // A question is open and the board went still again.
+  #follow(snap, t, lastMotion, events) {
+    const p = this.params;
+    const q = this.question;
+    if (q.stuckSince !== null && this.#sameView(snap, q.looked)) {
+      if (t - q.stuckSince >= p.mismatchAfterMs) this.#mismatch(q.stray, t, events);
+      return;
+    }
+    q.looked = { snap, ref: this.ref, seen: this.seen, fen: this.chess.fen() };
+
+    // First look again from the last picture we were sure of. An arm may
+    // have left, or a second move made the first one plain.
+    const base = this.#observe(snap);
+    const nothing = scoreCandidate(this.#candidates('none'), base, p);
+    if (nothing.fits && !this.#faintMove(base)) {
+      this.#close(t, events);
+      this.#accept(snap, base);
+      this.#setState('watching', t, events);
+      return;
+    }
+    if (this.#newGame(snap, base, t, events)) return;
+
+    const obs = this.#observe(snap, q.ref, q.lines[0].seen);
+    const still = scoreCandidate(noMove(new Chess(q.lines[0].fen), q.lines[0].seen), obs, p);
+
+    // An explanation from the old picture has to be long enough to cover
+    // every change we watched since. Only a question about something half
+    // finished may turn out to be the start of a single move.
+    const watched = q.steps || q.reason !== 'partial' ? 1 + q.steps + (still.fits ? 0 : 1) : 1;
+    if (watched <= 2) {
+      const again = this.#explain(base, nothing).commit;
+      if (again && again.cand.moves.length >= watched && !(again.cand.moves.length === 1 && maybeCastling(this.chess, again.cand.moves[0]))) {
+        this.#close(t, events);
+        this.#commit(again, snap, base, t, lastMotion, events);
+        return;
+      }
+    }
+
+    // Then follow every line one move further.
+    if (still.fits) {
+      q.stuckSince = null;
+      return;
+    }
+    const next = [];
+    for (const line of q.lines) {
+      const c = new Chess(line.fen);
+      const found = rank(singleMoves(c, line.seen), this.#judgedFrom(obs, { ...obs.picture, seen: line.seen }), p);
+      for (const s of found) {
+        if (!s.fits && !s.possible) continue;
+        const m = s.cand.moves[0];
+        if (maybeCastling(c, m) && (this.waitingSince === null || t - this.waitingSince < p.castlingHoldMs)) {
+          if (this.waitingSince === null) this.waitingSince = t;
+          return;
+        }
+        c.move(plain(m));
+        next.push({ ...line, moves: [...line.moves, m], fen: c.fen(), seen: layoutKeeping(c, obs.occluded, line.seen), score: line.score + s.score, fits: s.fits });
+        c.undo();
+      }
+    }
+    if (!next.some((l) => l.fits)) {
+      q.stuckSince ??= t;
+      q.stray = still.stray;
+      if (t - q.stuckSince >= p.mismatchAfterMs) this.#mismatch(still.stray, t, events);
+      return;
+    }
+    next.sort((a, b) => b.score - a.score);
+    q.lines = next.filter((l) => l.score >= next[0].score - p.lineWindow).slice(0, p.maxLines);
+    // Dropping a line for its score is a guess; dropping it because the
+    // move was impossible is not.
+    if (q.lines.length < next.length && new Set(q.lines.map((l) => l.choice)).size < new Set(next.map((l) => l.choice)).size) q.firm = false;
+    q.ref = mergeSnapshot(this.warp, snap, q.ref, obs.occluded);
+    q.steps += 1;
+    q.stuckSince = null;
+    events.push({ type: 'followed', t, id: q.id, steps: q.steps });
+    if (q.firm && q.lines.length === 1) this.#settle(q.lines[0], q.ref, 'later', t, events, q.lines[0].seen);
+  }
+
+  // Write a line into the record.
+  #settle(line, picture, how, t, events, seen = null) {
+    this.#close(t, events);
+    if (line.back) {
+      const m = this.chess.undo();
+      events.push({ type: 'undo', t, how, san: m && m.san });
+    }
+    for (const m of line.moves) this.chess.move(plain(m));
+    this.undone = null;
+    this.#accept(picture, null);
+    if (seen) {
+      this.seen = seen;
+      this.past.pop();
+      this.#remember();
+    }
+    if (line.moves.length) {
+      const kind = line.back ? 'replace' : line.moves.length > 1 ? 'pair' : 'move';
+      events.push({ type: 'commit', t, how, kind, san: line.moves.map((m) => m.san), uci: line.moves.map(uci), latency: null });
+    }
+    this.#afterMoves(line.moves, t, events);
+  }
+
+  #close(t, events) {
+    if (!this.question) return;
+    events.push({ type: 'ask-closed', t, id: this.question.id });
+    this.question = null;
+  }
+
   // The user picked option `index` of question `id`, or none (null).
   answer(id, index, t) {
     const events = [];
-    const q = this.pending;
+    const q = this.question;
     if (!q || q.id !== id) return events;
-    this.pending = null;
     if (index === null || index === undefined) {
       this.dismissed = q.sig;
+      this.looked = null;
+      this.question = null;
       this.#setState('waiting', t, events);
       return events;
     }
-    const chosen = q.options[index];
-    const { cand } = chosen;
-    if (cand.kind === 'takeback') {
-      this.chess.undo();
-      this.#afterRecord(q.snap, q.obs, cand.states);
-      events.push({ type: 'undo', t, how: 'tap' });
-    } else {
-      if (cand.kind === 'replace') {
-        this.chess.undo();
-        events.push({ type: 'undo', t, how: 'tap' });
-      }
-      this.#commit(chosen, q.snap, q.obs, t, null, events, 'tap');
-      return events;
+    const lines = q.lines.filter((l) => l.choice === index);
+    const line = lines.length ? lines[0] : q.starts[index];
+    // Two lines can share the answer and still differ later on. Record
+    // what they agree on; the rest has to be seen again.
+    let agreed = line.moves.length;
+    for (const l of lines) {
+      let k = 0;
+      while (k < agreed && l.moves[k] && uci(l.moves[k]) === uci(line.moves[k])) k++;
+      agreed = k;
     }
-    this.#setState('watching', t, events);
+    if (agreed === line.moves.length) {
+      this.#settle(line, lines.length ? q.ref : q.first, 'tap', t, events, line.seen);
+    } else {
+      this.#settle(q.starts[index], q.first, 'tap', t, events, q.starts[index].seen);
+    }
     return events;
   }
 
   // Manual corrections from the "fix move" picker.
   undo(t) {
+    const events = [];
+    this.#close(t, events);
     const m = this.chess.undo();
-    if (m) this.needsBaseline = true;
-    return m ? [{ type: 'undo', t, how: 'manual', san: m.san }] : [];
+    if (!m) return events;
+    // Go back to a picture from before that move. The board may show a
+    // different move there, and the next look will find it.
+    const ply = this.chess.history().length;
+    while (this.past.length > 1 && this.past[this.past.length - 1].ply > ply) this.past.pop();
+    const p = this.past[this.past.length - 1];
+    if (p && p.ply <= ply) {
+      this.ref = p.ref;
+      this.seen = p.seen;
+    }
+    this.undone = uci(m);
+    this.over = false;
+    this.#handChanged();
+    events.push({ type: 'undo', t, how: 'manual', san: m.san });
+    return events;
   }
 
   play(san, t) {
     const events = [];
+    this.#close(t, events);
     const m = this.chess.move(san);
-    this.pending = null;
-    this.needsBaseline = true;
-    this.waitingSince = null;
-    this.unexplainedSince = null;
-    this.mismatchShown = false;
+    this.undone = null;
+    this.#handChanged();
     events.push({ type: 'commit', t, how: 'manual', kind: 'move', san: [m.san], uci: [uci(m)], latency: null });
     this.#checkGameOver(t, events);
     return events;
+  }
+
+  #handChanged() {
+    this.looked = null;
+    this.byHand = true;
+    this.waitingSince = null;
+    this.unexplainedSince = null;
+    this.mismatchShown = false;
   }
 
   // Change the piece of the last move's promotion (the camera can't tell).
   setPromotion(piece, t) {
     const last = this.chess.undo();
     if (!last || !last.promotion) {
-      if (last) this.chess.move(last);
+      if (last) this.chess.move(plain(last));
       return [];
     }
     const m = this.chess.move({ from: last.from, to: last.to, promotion: piece });
+    this.seen = layoutOf(this.chess);
     const events = [{ type: 'promotion-changed', t, san: m.san }];
     // The new piece may give mate where the queen didn't, or the reverse.
     this.#checkGameOver(t, events);
@@ -334,9 +660,12 @@ export class Tracker {
 
   #checkGameOver(t, events) {
     const c = this.chess;
-    if (c.isCheckmate()) events.push({ type: 'gameover', t, result: c.turn() === 'w' ? '0-1' : '1-0', reason: 'checkmate' });
-    else if (c.isStalemate()) events.push({ type: 'gameover', t, result: '1/2-1/2', reason: 'stalemate' });
-    else if (c.isInsufficientMaterial()) events.push({ type: 'gameover', t, result: '1/2-1/2', reason: 'insufficient material' });
+    let end = null;
+    if (c.isCheckmate()) end = { result: c.turn() === 'w' ? '0-1' : '1-0', reason: 'checkmate' };
+    else if (c.isStalemate()) end = { result: '1/2-1/2', reason: 'stalemate' };
+    else if (c.isInsufficientMaterial()) end = { result: '1/2-1/2', reason: 'insufficient material' };
+    this.over = Boolean(end);
+    if (end) events.push({ type: 'gameover', t, ...end });
   }
 
   #setState(state, t, events) {
@@ -348,9 +677,26 @@ export class Tracker {
 
 const uci = (m) => m.from + m.to + (m.promotion || '');
 
+// Did the squares of the move itself visibly change? After a correction by
+// hand the record can be ahead of the picture, and a move that puts a
+// piece back where the picture had it would "fit" without being seen.
+function witnessed(scored) {
+  const { moves, states } = scored.cand;
+  return moves.every((m) => {
+    const from = states[squareIndex(m.from)] !== SAME;
+    const to = states[squareIndex(m.to)] !== SAME;
+    return moves.length === 1 ? from && to : from || to;
+  });
+}
+
+// Two explanations that leave the board looking the same.
+const sameEnd = (a, b) => a.states.every((s, sq) => s === b.states[sq] && a.afterOcc[sq] === b.afterOcc[sq]) &&
+  a.kind === b.kind && a.san.join() === b.san.join();
+const plain = (m) => ({ from: m.from, to: m.to, promotion: m.promotion });
+
 function pickOptions(pool, best, p) {
   const out = [best];
-  for (const s of pool) {
+  for (const s of [...pool].sort((a, b) => b.score - a.score)) {
     if (out.length >= p.maxOptions) break;
     if (s === best || s.score < best.score - p.askWindow) continue;
     if (s.fits || s.missing.length <= 1) out.push(s);
@@ -361,7 +707,7 @@ function pickOptions(pool, best, p) {
 // A new reference picture, keeping the old pixels for squares that are
 // covered right now (so an arm resting on the board doesn't get baked in).
 export function mergeSnapshot(warp, snap, ref, occluded) {
-  if (!ref || !occluded.some((x) => x)) return snap;
+  if (!ref || !occluded || !occluded.some((x) => x)) return snap;
   const out = { ...snap, stats: Object.fromEntries(Object.entries(snap.stats).map(([k, v]) => [k, v.slice()])) };
   for (const key of PIXEL_KEYS) out[key] = snap[key].slice();
   for (let k = 0; k < out.E.length; k++) {

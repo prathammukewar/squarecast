@@ -15,8 +15,21 @@ export const DEFAULTS = {
   changeMin: -5,
   changeMax: 7,
   occupancyWeight: 0.6,
+  // A reading can be flat wrong when a tall piece leans over a square, so
+  // no single one may count for more than this.
+  occupancyFor: 5,
+  occupancyAgainst: -3,
   seenChange: 0.5, // evidence a changed square needs to count as seen
   strayChange: 1.5, // evidence that marks an unexplained change
+  changeWeight: 0.5, // of plain change and occupancy, next to what the camera should see
+  lookFor: 4, // how far the predicted look of a square can make up for little change
+  lookAgainst: -3,
+  leftOver: 4, // changed patches (of 25) a moved piece doesn't account for
+  shortlist: 80,
+  clearLead: 14, // so far behind, an explanation is out even if nothing contradicts it
+  doubt: -2.5, // above this, "unchanged" is only a guess
+  // How much rarer than an ordinary move each kind of explanation is.
+  prior: { none: 0, move: 0, pair: -2, takeback: -2, replace: -4, newgame: 0 },
 };
 
 // Turn raw per-square change into evidence. d is divided by the typical
@@ -38,44 +51,53 @@ export function changeEvidence(d, occluded, params = DEFAULTS) {
   return { llr, noise };
 }
 
-// obs: { llr, occluded, occ (log-probs, 3 per square), beforeOcc, spill }
+// obs: { llr, occluded, occ (log-probs, 3 per square), beforeOcc, before
+// (piece codes), sight }. sight, when there is one, compares the picture
+// with what each candidate would look like from where the camera stands
+// (see sight.js). Without it a candidate is judged square by square.
 export function scoreCandidate(cand, obs, params = DEFAULTS) {
-  const { llr, occluded, occ, beforeOcc, spill } = obs;
-  // Squares an angled camera sees partly through the pieces that moved.
-  const maybe = new Uint8Array(64);
-  if (spill) {
-    for (let sq = 0; sq < 64; sq++) {
-      if (cand.states[sq] !== SAME) for (const s of spill[sq]) maybe[s] = 1;
-    }
-  }
-  let score = 0;
+  const { llr, occluded, occ, beforeOcc } = obs;
+  const moved = cand.states.some((s) => s !== SAME);
+  const view = moved && obs.sight ? obs.sight.judge(obs.before, cand.after) : null;
+  let score = (params.prior[cand.kind] || 0) + (view ? view.total : 0);
   let optimisticExtra = 0;
   const missing = [];
   const hidden = [];
+  const stray = [];
+  let faint = false; // something needed was hardly there at all
   for (let sq = 0; sq < 64; sq++) {
-    let state = cand.states[sq];
-    if (state === SAME && maybe[sq]) state = UNKNOWN;
-    if (state === SAME) continue;
+    const state = cand.states[sq];
+    if (state === SAME) {
+      if (occluded[sq] || llr[sq] <= params.strayChange) continue;
+      // Changed, though nothing on it moved. Fine if a piece that did
+      // move stands in front of it, as seen from the camera.
+      if (view && view.touches[sq] && view.leftOver[sq] < params.leftOver) continue;
+      stray.push(sq);
+      continue;
+    }
     if (occluded[sq]) {
       hidden.push(sq);
       if (state === CHANGED) optimisticExtra += params.changeMax;
       continue;
     }
+    if (state === UNKNOWN) {
+      score += Math.log(0.5 + 0.5 * Math.exp(llr[sq]));
+      continue;
+    }
     const after = cand.afterOcc[sq];
     const occScore = occ ? occ[sq * 3 + after] - occ[sq * 3 + beforeOcc[sq]] : 0;
-    if (state === CHANGED) {
-      // Occupancy only adds or subtracts evidence. It never vetoes a
-      // change we saw: with an angled camera, a tall piece in front can
-      // make an empty square look occupied.
-      score += llr[sq] + params.occupancyWeight * occScore;
-      if (llr[sq] < params.seenChange) missing.push(sq);
-    } else if (state === UNKNOWN) {
-      score += Math.log(0.5 + 0.5 * Math.exp(llr[sq]));
-    }
-  }
-  const stray = [];
-  for (let sq = 0; sq < 64; sq++) {
-    if (cand.states[sq] === SAME && !maybe[sq] && !occluded[sq] && llr[sq] > params.strayChange) stray.push(sq);
+    // Occupancy only adds or subtracts evidence. It never vetoes a
+    // change we saw: with an angled camera, a tall piece in front can
+    // make an empty square look occupied.
+    // And a square that looks the same as before still holds what it
+    // held, whatever the classifier now thinks of it.
+    const reading = params.occupancyWeight * (llr[sq] > 0 ? occScore : Math.min(0, occScore));
+    const weight = view ? params.changeWeight : 1;
+    score += weight * (llr[sq] + Math.max(params.occupancyAgainst, Math.min(params.occupancyFor, reading)));
+    const looks = view ? Math.max(params.lookAgainst, Math.min(params.lookFor, 0.5 * view.support[sq])) : 0;
+    const seen = llr[sq] + looks;
+    if (seen < params.seenChange) missing.push(sq);
+    if (seen <= params.doubt) faint = true;
   }
   return {
     cand,
@@ -85,6 +107,9 @@ export function scoreCandidate(cand, obs, params = DEFAULTS) {
     stray,
     hidden,
     fits: missing.length === 0 && stray.length === 0 && hidden.length === 0,
+    // Nothing speaks against it: whatever it needs and we didn't see is
+    // covered, or too faint to call.
+    possible: stray.length === 0 && !faint,
   };
 }
 
@@ -99,5 +124,16 @@ export function strayChanges(obs, params = DEFAULTS) {
 }
 
 export function rank(cands, obs, params = DEFAULTS) {
-  return cands.map((c) => scoreCandidate(c, obs, params)).sort((a, b) => b.score - a.score);
+  let list = cands;
+  if (obs.sight && cands.length > params.shortlist) {
+    // Working out what a thousand pairs of moves would look like takes too
+    // long on a phone. Only do it for the ones whose squares changed.
+    const plain = { ...obs, sight: null };
+    list = cands
+      .map((c) => scoreCandidate(c, plain, params))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, params.shortlist)
+      .map((r) => r.cand);
+  }
+  return list.map((c) => scoreCandidate(c, obs, params)).sort((a, b) => b.score - a.score);
 }

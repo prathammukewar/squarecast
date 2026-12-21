@@ -24,7 +24,8 @@ export async function evaluate({ frames, corners, width, height, truth, fen, opt
 
 // The person holding the phone, played from the true game record. Feed it
 // every event the tracker emits.
-export function createOperator({ tracker, truth, fen, verbose = false }) {
+// alone: nobody is there. Questions and alerts go unanswered.
+export function createOperator({ tracker, truth, fen, alone = false, verbose = false }) {
   const truthMoves = movesOf(truth.map((x) => x.san ?? x), fen);
   const doneTimes = truth.every((x) => x.done != null) ? truth.map((x) => x.done) : null;
   const m = {
@@ -72,6 +73,9 @@ export function createOperator({ tracker, truth, fen, verbose = false }) {
       if (e.type === 'calibrated') {
         m.calibrationMisses = e.mismatched.length;
         note(t, `calibrated, ${e.mismatched.length} squares disagree`);
+      } else if (e.type === 'undo' && e.how !== 'manual') {
+        ply--;
+        note(t, `${e.how} undo ${e.san}`);
       } else if (e.type === 'commit' && e.how !== 'manual') {
         const got = e.uci;
         const want = truthMoves.slice(ply, ply + got.length);
@@ -94,7 +98,7 @@ export function createOperator({ tracker, truth, fen, verbose = false }) {
           }
         }
         ply += got.length;
-        if (e.how === 'auto') {
+        if (e.how === 'auto' || e.how === 'later') {
           m.auto += got.length;
           if (e.latency != null) m.latencies.push(e.latency);
         } else {
@@ -107,6 +111,11 @@ export function createOperator({ tracker, truth, fen, verbose = false }) {
         const index = e.options.findIndex((o) =>
           (o.kind === 'move' && want[0] && sameMove(o.san[0], want[0])) ||
           (o.kind === 'pair' && want.length === 2 && sameMove(o.san[0], want[0]) && sameMove(o.san[1], want[1])));
+        if (alone) {
+          if (index < 0) m.badPrompts++;
+          note(t, `unanswered (${e.reason}): ${e.options.map((o) => o.kind + ' ' + o.san.join(' ')).join(' | ')}`);
+          continue;
+        }
         note(t, `ask (${e.reason}): ${e.options.map((o) => o.kind + ' ' + o.san.join(' ')).join(' | ')}`);
         if (index >= 0) {
           handle(tracker.answer(e.id, index, t), t);
@@ -118,14 +127,26 @@ export function createOperator({ tracker, truth, fen, verbose = false }) {
       } else if (e.type === 'mismatch') {
         m.mismatches++;
         note(t, `board doesn't match the record (${e.squares.length} squares)`);
-        fixByHand(t);
+        if (!alone) fixByHand(t);
       } else if (e.type === 'gameover') {
         note(t, `game over: ${e.result} (${e.reason})`);
       }
     }
   };
 
+  // Someone picks the phone up at the end and answers what is still open.
+  const answerOpen = (t) => {
+    for (let i = 0; i < 5 && tracker.question; i++) {
+      const q = tracker.question;
+      const shown = q.starts.slice(0, 3);
+      const right = shown.findIndex((l) => l.moves.length && l.moves.every((mv, k) => truthMoves[ply - l.back + k] && sameMove(mv.san, truthMoves[ply - l.back + k])));
+      if (right < 0) return;
+      handle(tracker.answer(q.id, right, t), t);
+    }
+  };
+
   const finish = () => {
+    if (alone) answerOpen(Infinity);
     m.missed = truthMoves.length - ply;
     m.pgn = tracker.chess.pgn();
     return m;

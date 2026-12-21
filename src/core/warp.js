@@ -106,6 +106,14 @@ export class BoardWarp {
       this.regions[sq] = Int32Array.from(list);
     }
     this.#buildSpill();
+    // Squares that are cut off by the edge of the picture. They can never
+    // be seen to change, so they count as covered.
+    this.cutOff = new Uint8Array(64);
+    for (let sq = 0; sq < 64; sq++) {
+      let out = 0;
+      for (const k of this.regions[sq]) if (this.src[k] < 0) out++;
+      if (out > 0.3 * this.regions[sq].length) this.cutOff[sq] = 1;
+    }
   }
 
   // Squares behind each square, as seen from the camera, that a piece on
