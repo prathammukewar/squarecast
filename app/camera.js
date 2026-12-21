@@ -23,6 +23,7 @@ export class FrameSource {
     this.video = video;
     this.canvas = document.createElement('canvas');
     this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+    this.onResize = null; // called when the picture changes shape (the phone was turned)
     this.sizeFromVideo();
   }
 
@@ -39,6 +40,7 @@ export class FrameSource {
   grab() {
     if (this.video.videoWidth && Math.abs(this.video.videoWidth / this.video.videoHeight - this.width / this.height) > 0.01) {
       this.sizeFromVideo();
+      this.onResize?.();
     }
     this.ctx.drawImage(this.video, 0, 0, this.width, this.height);
     const img = this.ctx.getImageData(0, 0, this.width, this.height);
@@ -58,6 +60,12 @@ export class FrameSource {
   }
 }
 
+// Between moves nothing happens for minutes. After a few quiet seconds
+// look less often, which saves battery and heat; a hand over the board
+// brings back full speed.
+const QUIET_AFTER_MS = 4000;
+const QUIET_FPS = 4;
+
 // Sends frames to the worker at up to `fps`, never more than one in
 // flight, so a slow phone drops frames instead of falling behind.
 export class FramePump {
@@ -70,9 +78,11 @@ export class FramePump {
     this.last = 0;
     this.times = [];
     this.onFrameDone = null;
+    this.lastMotion = 0;
     worker.addEventListener('message', (e) => {
       if (e.data.type !== 'frame-done') return;
       this.busy = false;
+      if (e.data.moving) this.lastMotion = performance.now();
       this.times.push(e.data.ms);
       if (this.times.length > 50) this.times.shift();
       if (this.onFrameDone) this.onFrameDone(e.data);
@@ -82,10 +92,13 @@ export class FramePump {
   start() {
     if (this.running) return;
     this.running = true;
+    this.lastMotion = performance.now();
     const tick = () => {
       if (!this.running) return;
       const now = performance.now();
-      if (!this.busy && now - this.last >= this.interval && this.source.video.readyState >= 2) {
+      const quiet = now - this.lastMotion > QUIET_AFTER_MS;
+      const interval = quiet ? Math.max(this.interval, 1000 / QUIET_FPS) : this.interval;
+      if (!this.busy && now - this.last >= interval && this.source.video.readyState >= 2) {
         this.last = now;
         this.busy = true;
         const f = this.source.grab();
@@ -99,6 +112,11 @@ export class FramePump {
 
   stop() {
     this.running = false;
+  }
+
+  // Has the worker been silent on a frame for this long?
+  stuckFor(ms) {
+    return this.running && this.busy && performance.now() - this.last > ms;
   }
 
   // Median milliseconds the worker spends per frame.

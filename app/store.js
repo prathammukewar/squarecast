@@ -2,7 +2,7 @@
 // unfinished games, optional test recordings, and settings.
 
 const DB = 'squarecast';
-const VERSION = 1;
+const VERSION = 2;
 
 let dbPromise = null;
 
@@ -15,8 +15,16 @@ function open() {
       if (!db.objectStoreNames.contains('games')) db.createObjectStore('games', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('recordings')) db.createObjectStore('recordings', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings');
+      if (!db.objectStoreNames.contains('chunks')) db.createObjectStore('chunks');
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      // Another tab with a newer version needs this one out of the way.
+      req.result.onversionchange = () => {
+        req.result.close();
+        dbPromise = null;
+      };
+      resolve(req.result);
+    };
     req.onerror = () => reject(req.error);
   });
   return dbPromise;
@@ -40,11 +48,18 @@ export const games = {
   remove: (id) => tx('games', 'readwrite', (s) => s.delete(id)),
 };
 
+// A test recording is one entry with its details, plus the video in
+// pieces, each saved as it is recorded. Keys of pieces are [game id, n].
+const piecesOf = (id) => IDBKeyRange.bound([id, 0], [id, Infinity]);
 export const recordings = {
   put: (rec) => tx('recordings', 'readwrite', (s) => s.put(rec)),
   get: (id) => tx('recordings', 'readonly', (s) => s.get(id)),
-  remove: (id) => tx('recordings', 'readwrite', (s) => s.delete(id)),
-  keys: () => tx('recordings', 'readonly', (s) => s.getAllKeys()),
+  addChunk: (id, n, chunk) => tx('chunks', 'readwrite', (s) => s.put(chunk, [id, n])),
+  chunks: (id) => tx('chunks', 'readonly', (s) => s.getAll(piecesOf(id))),
+  remove: async (id) => {
+    await tx('recordings', 'readwrite', (s) => s.delete(id));
+    await tx('chunks', 'readwrite', (s) => s.delete(piecesOf(id)));
+  },
 };
 
 export const settings = {

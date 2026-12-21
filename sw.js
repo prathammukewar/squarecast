@@ -2,7 +2,7 @@
 // first opened, and served from the cache after that. Bump VERSION when
 // any file changes so phones pick up the new files.
 
-const VERSION = 'squarecast-3';
+const VERSION = 'squarecast-4';
 const FILES = [
   './',
   'index.html',
@@ -26,6 +26,7 @@ const FILES = [
   'src/core/pgn.js',
   'src/core/pipeline.js',
   'src/core/score.js',
+  'src/core/sight.js',
   'src/core/squares.js',
   'src/core/tracker.js',
   'src/core/warp.js',

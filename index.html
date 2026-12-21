@@ -23,6 +23,10 @@
     <h1>Squarecast</h1>
     <p class="lede">Put a phone on a stand over a chessboard. It records the game as you play.</p>
   </header>
+  <div id="resume" class="resume" hidden>
+    <p id="resume-text"></p>
+    <div class="row"><button id="resume-go" class="primary">Pick it up again</button><button id="resume-no">It is finished</button></div>
+  </div>
   <div class="stack">
     <button id="start-camera" class="primary big">Record a game</button>
     <button id="start-demo" class="big">Try it on a demo board</button>
@@ -82,7 +86,7 @@
     </div>
 
     <div id="step-check" class="step" hidden>
-      <h2>Starting position</h2>
+      <h2 id="check-title">Starting position</h2>
       <p id="check-text">Set up the pieces and keep hands off the board for a moment.</p>
       <div class="row end"><button id="recheck">Check again</button><button id="to-details" class="primary" disabled>Next</button></div>
     </div>
@@ -133,6 +137,7 @@
   <div class="sheet-body">
     <h2 id="sheet-title"></h2>
     <p id="sheet-text"></p>
+    <p id="sheet-more" class="muted"></p>
     <div id="sheet-options" class="options"></div>
     <div class="row end"><button id="sheet-cancel"></button></div>
   </div>
@@ -147,6 +152,7 @@
     <button data-result="0-1">0-1</button>
   </div>
   <pre id="pgn" class="pgn"></pre>
+  <button id="trim" class="quiet" hidden>Remove the last move</button>
   <div class="stack">
     <button id="analyze" class="primary">Analyze on Lichess</button>
     <div class="row">
