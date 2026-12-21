@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { Chess } from '../src/vendor/chess.js';
 import { BoardWarp } from '../src/core/warp.js';
 import { snapshot, compare } from '../src/core/features.js';
-import { Sight, Evidence, cameraPosition } from '../src/core/sight.js';
+import { Sight, Evidence, cameraPosition, cameraTilt } from '../src/core/sight.js';
 import { singleMoves, layoutOf } from '../src/core/moves.js';
 import { squareIndex } from '../src/core/squares.js';
 import { Scene } from '../src/demo/scene.js';
@@ -22,6 +22,7 @@ test('the four corners give the position of the camera', () => {
   for (const [tilt, azimuth, distance] of [[30, 25, 13], [45, 0, 12], [45, 90, 14], [58, 180, 14]]) {
     const { scene, warp } = make({ tilt, azimuth, distance });
     const found = cameraPosition(warp.H, warp.width, warp.height);
+    assert.ok(Math.abs(cameraTilt(warp.H, warp.width, warp.height) - tilt) < 1);
     found.forEach((v, i) => assert.ok(Math.abs(v - scene.cam.C[i]) < 0.05, `tilt ${tilt}: ${found} is not ${scene.cam.C}`));
   }
 });

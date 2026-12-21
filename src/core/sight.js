@@ -89,6 +89,13 @@ export function leaningOut(warp, cell, C) {
   });
 }
 
+// How far the camera is from straight overhead, in degrees, as seen from
+// the middle of the board.
+export function cameraTilt(H, width, height) {
+  const [x, y, z] = cameraPosition(H, width, height);
+  return (Math.atan2(Math.hypot(x - 4, y - 4), z) * 180) / Math.PI;
+}
+
 export class Sight {
   constructor(warp) {
     this.warp = warp;

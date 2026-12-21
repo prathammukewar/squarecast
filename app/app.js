@@ -3,6 +3,7 @@
 
 import { Chess } from '../src/vendor/chess.js';
 import { BoardWarp } from '../src/core/warp.js';
+import { cameraTilt } from '../src/core/sight.js';
 import { suggestOrientation, rotations } from '../src/core/orientation.js';
 import { formatPgn, pgnDate } from '../src/core/pgn.js';
 import { openCamera, FrameSource, FramePump, ScreenKeeper } from './camera.js';
@@ -248,9 +249,9 @@ function cornerHints(points) {
     return a + p[0] * q[1] - q[0] * p[1];
   }, 0) / 2);
   const ring = rotations(points)[0];
-  let tilt = 1;
+  let tilt = 0;
   try {
-    tilt = new BoardWarp({ corners: ring, width: W, height: H }).tilt;
+    tilt = cameraTilt(new BoardWarp({ corners: ring, width: W, height: H }).H, W, H);
   } catch {
     // Corners in a line; the hint below covers it.
   }
@@ -258,7 +259,7 @@ function cornerHints(points) {
   let hint = '';
   if (area < W * H * 0.12) hint = 'The board is small in the picture. Move the phone closer or zoom in.';
   else if (nearEdge) hint = 'Leave a little space between the board and the edge of the picture.';
-  else if (tilt > 2.2) hint = 'The camera is low. Raise it, or point it more steeply down.';
+  else if (tilt > 50) hint = 'The camera is low, so a king can hide the square behind it. Raise it if you can.';
   $('corner-hint').textContent = hint;
 }
 

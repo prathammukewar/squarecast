@@ -60,6 +60,7 @@ export class Tracker {
     this.exposure = 1;
     this.lastSnap = null;
     this.looked = null; // the last look, while waiting for the board to make sense
+    this.between = null; // the last look that made no sense
     this.state = 'calibrating';
     this.question = null;
     this.dismissed = null;
@@ -233,7 +234,7 @@ export class Tracker {
     if (p.pairs) {
       const pairs = rank(this.#candidates('pairs'), obs, p);
       const bp = pairs[0];
-      if (bp && bp.fits) {
+      if (bp && bp.fits && !this.#outOfOrder(bp)) {
         const doubts = others(bp, [pairs, singles, extras]);
         if (!doubts.length && uci(bp.cand.moves[0]) !== this.undone && witnessed(bp) && lead(bp, [pairs, singles, extras]) >= p.pairMargin) return { ...found, commit: bp };
         if (doubts.length) return { ...found, ask: [bp, ...doubts.sort((a, b) => b.score - a.score)], reason: 'close' };
@@ -262,6 +263,19 @@ export class Tracker {
       if (llr[sq] > this.params.unsureChange || (occluded[sq] && !this.warp.cutOff[sq])) return false;
     }
     return true;
+  }
+
+  // Two moves explain the board, but an earlier look already showed the
+  // second one while the first had not been played. Then something we
+  // couldn't see came before (a pawn step behind a king, say), and the
+  // pair is wrong however well it fits.
+  #outOfOrder(pair) {
+    const b = this.between;
+    if (!b || b.ref !== this.ref || b.seen !== this.seen) return false;
+    const [first, second] = pair.cand.moves.map((m) => [squareIndex(m.from), squareIndex(m.to)]);
+    const p = this.params;
+    return first.every((sq) => !b.obs.occluded[sq] && b.obs.llr[sq] < p.doubt) &&
+      second.some((sq) => !first.includes(sq) && b.obs.llr[sq] > p.strayChange);
   }
 
   #decide(snap, t, lastMotion, events) {
@@ -307,6 +321,7 @@ export class Tracker {
     if (found.ask && this.#ask(found.reason, found.ask, snap, obs, t, events)) return;
 
     // Part way through something. Wait, but not forever.
+    this.between = look;
     const { singles, extras } = found;
     const best = singles[0];
     this.#setState('waiting', t, events);

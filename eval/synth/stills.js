@@ -6,6 +6,7 @@
 //   node eval/synth/stills.js                      12 games, someone answers questions
 //   node eval/synth/stills.js --games 40 --alone   nobody ever touches the phone
 //   node eval/synth/stills.js --hard               low cameras, bad light, careless placing
+//   node eval/synth/stills.js --slop 0.15          corners marked that many squares off
 //   node eval/synth/stills.js --seed 7 --games 1 -v
 
 import { Chess } from '../../src/vendor/chess.js';
@@ -96,7 +97,8 @@ export class Placement {
   }
 }
 
-export function playGame({ seed, plies = 60, alone = false, tilt, hard = false, verbose = false }) {
+// slop: how far off the corners are marked, in squares.
+export function playGame({ seed, plies = 60, alone = false, tilt, hard = false, slop = hard ? 0.1 : 0.06, verbose = false }) {
   const rand = mulberry32(seed);
   const game = randomGame(rand, plies);
   const setup = randomSetup(rand, seed, { tilt, hard });
@@ -104,7 +106,10 @@ export function playGame({ seed, plies = 60, alone = false, tilt, hard = false, 
   // Setup makes sure the whole board is in the picture, so do the same.
   const inside = ([x, y]) => x > 8 && y > 8 && x < scene.W - 8 && y < scene.H - 8;
   while (!scene.corners().every(inside)) scene = new Scene({ ...setup, distance: (setup.distance += 1) });
-  const warp = new BoardWarp({ corners: scene.corners(), width: scene.W, height: scene.H });
+  const tap = mulberry32(seed * 104729 + 7);
+  const square = Math.hypot(...[0, 1].map((i) => scene.corners()[1][i] - scene.corners()[0][i])) / 8;
+  const corners = scene.corners().map((c) => c.map((v) => v + (tap() - 0.5) * 2 * slop * square));
+  const warp = new BoardWarp({ corners, width: scene.W, height: scene.H });
   const tracker = new Tracker(warp);
   const placement = new Placement(rand, hard ? 0.17 : 0.09);
   const start = new Chess().fen();
@@ -145,7 +150,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const started = Date.now();
   for (let i = 0; i < games; i++) {
     const seed = seed0 + i;
-    const { setup, m } = playGame({ seed, plies, alone, tilt: args.includes('--tilt') ? num('--tilt') : undefined, hard, verbose });
+    const { setup, m } = playGame({ seed, plies, alone, tilt: args.includes('--tilt') ? num('--tilt') : undefined, hard, slop: args.includes('--slop') ? num('--slop') : undefined, verbose });
     const s = summarize(m);
     const row = byTilt.get(setup.tilt) || Object.fromEntries(Object.keys(total).map((k) => [k, 0]));
     for (const k of Object.keys(total)) {

@@ -96,6 +96,24 @@ test('a move undone by hand comes back only as a question', () => {
   assert.deepEqual(types(d.show(at(['e4', 'e5']), 2)), ['ask']);
 });
 
+test('two moves are not recorded in an order the camera saw to be wrong', () => {
+  // White's first move went unseen (here: it is simply not on the board),
+  // Black's reply was seen, then White's next move.
+  const b = table();
+  b.show(START);
+  const replyOnly = new Chess(at(['e3', 'a6']));
+  replyOnly.remove('e3');
+  replyOnly.put({ type: 'p', color: 'w' }, 'e2');
+  assert.deepEqual(types(b.show(replyOnly.fen(), 3)), []);
+  const after = new Chess(at(['Nc3', 'a6']));
+  const events = b.show(after.fen(), 14);
+  assert.ok(!types(events).includes('commit'));
+  assert.ok(types(events).includes('mismatch'));
+  // Entering the move that was missed is enough; the rest is on the board.
+  b.tracker.play('e3', 30000);
+  assert.ok(!b.tracker.chess.history().includes('Nc3'));
+});
+
 test('a piece straightened on its square changes nothing', () => {
   const b = table();
   b.show(START);
@@ -127,7 +145,7 @@ test('the setup check notices a missing piece and a board marked the wrong way a
 // Low camera, poor light, careless placing, and nobody near the phone.
 for (const seed of [312, 328]) {
   test(`a question nobody answers is settled by later moves (game ${seed})`, () => {
-    const { m } = playGame({ seed, plies: 14, tilt: 50, hard: true, alone: true });
+    const { m } = playGame({ seed, plies: 14, tilt: 50, hard: true, slop: 0, alone: true });
     assert.equal(m.prompts, 1);
     assert.equal(m.wrong, 0);
     assert.equal(m.missed, 0);
