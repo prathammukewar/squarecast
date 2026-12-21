@@ -7,10 +7,12 @@ import { cameraTilt } from '../src/core/sight.js';
 import { suggestOrientation, rotations } from '../src/core/orientation.js';
 import { formatPgn, pgnDate } from '../src/core/pgn.js';
 import { openCamera, FrameSource, FramePump, ScreenKeeper } from './camera.js';
-import { CornerEditor, drawGrid } from './corners.js';
-import { MiniBoard } from './board.js';
+import { CornerEditor, drawGrid, drawArrows } from './corners.js';
+import { MiniBoard, ARROW_COLORS } from './board.js';
 import { games, recordings, settings, persist } from './store.js';
-import { analyzeOnLichess, analysisUrl } from './lichess.js';
+import { analyzeOnLichess, analysisUrl, signInUrl, finishSignIn, signOut, myRounds, roundGames, pushGame, named, LichessError } from './lichess.js';
+import { Broadcaster, broadcastPgn, gameId } from './broadcast.js';
+import { drawSheet, moveRows } from './sheet.js';
 import { TestRecorder, recordingFiles } from './recorder.js';
 
 const $ = (id) => document.getElementById(id);
@@ -36,12 +38,15 @@ const S = {
   frame: null, // { width, height } the corners were marked in
   recorder: null,
   settings: { recording: false, lock: false, fps: 10 },
+  lichess: null, // { token, user } when signed in
+  editing: null, // the game open on the details screen
   hintTimer: null,
   chipTimer: null,
 };
 const screen = new ScreenKeeper();
 let board = null;
 const live = () => !$('stage').hidden && !$('step-live').hidden;
+const recording = () => !$('stage').hidden && Boolean(S.game?.live);
 
 // Screens ------------------------------------------------------------------
 
@@ -51,7 +56,11 @@ function show(id) {
   // Away from home, the phone's back button goes back inside the app
   // instead of closing it in the middle of a game.
   if (id !== 'home' && !history.state?.inside) history.pushState({ inside: true }, '');
-  if (id === 'home') offerResume();
+  document.querySelector('meta[name="theme-color"]').content = getComputedStyle($(id)).getPropertyValue('--page').trim();
+  if (id === 'home') {
+    offerResume();
+    showHomeSheet();
+  }
 }
 
 function onBack() {
@@ -59,8 +68,10 @@ function onBack() {
   if (open('home')) return;
   if (S.sheet === 'fix') closeSheet();
   else if (open('stage')) {
-    if (!live() || S.demo || !S.game?.sans.length || confirm('Stop recording? The moves so far are kept, and you can pick the game up again.')) leaveStage();
+    if (recording() && !live()) backToLive();
+    else if (!live() || S.demo || !S.game?.sans.length || confirm('Stop recording? The moves so far are kept, and you can pick the game up again.')) leaveStage();
   } else if (open('gameover')) leaveStage();
+  else if (open('edit')) closeEdit();
   else if (open('game-view')) openLibrary();
   else show('home');
   if (!open('home')) history.pushState({ inside: true }, '');
@@ -419,27 +430,62 @@ async function lockCamera() {
   if (Object.keys(lock).length) await track.applyConstraints({ advanced: [lock] }).catch(() => {});
 }
 
+// The details form is used in two places: before (or during) a game, and
+// on its own screen afterwards.
+function fillDetails(headers = {}) {
+  const form = $('details');
+  form.reset();
+  for (const el of form.elements) {
+    el.readOnly = false;
+    if (el.name !== 'Date') el.value = headers[el.name] || '';
+  }
+  form.Date.value = (headers.Date || pgnDate()).replace(/\./g, '-');
+}
+
+function readDetails() {
+  const headers = {};
+  for (const [k, v] of new FormData($('details')).entries()) if (String(v).trim()) headers[k] = String(v).trim();
+  headers.Date = (headers.Date || pgnDate()).replace(/-/g, '.');
+  if (headers.TimeControl) headers.TimeControl = timeControl(headers.TimeControl);
+  return headers;
+}
+
+// People write 90+30 for minutes and seconds; PGN wants seconds in both.
+function timeControl(text) {
+  const m = /^(\d{1,3})(?:\s*\+\s*(\d{1,3}))?$/.exec(text);
+  if (!m || Number(m[1]) >= 150) return text;
+  return `${m[1] * 60}${m[2] ? `+${Number(m[2])}` : ''}`;
+}
+
 function toDetails() {
   if (S.resume) {
     startLive(S.resume.headers);
     return;
   }
-  const form = $('details');
-  // Coming from "Same setup" or a new game: start from the last details.
-  if (S.game?.headers) for (const [k, v] of Object.entries(S.game.headers)) if (form[k] && k !== 'Date' && !form[k].value) form[k].value = v;
-  form.Date.value = pgnDate().replace(/\./g, '-');
-  $('to-live').textContent = S.game?.sans?.length ? 'Save' : 'Start';
+  hideAlert();
+  $('details-home').appendChild($('details'));
+  fillDetails(S.game?.headers);
+  $('to-live').textContent = S.game?.live ? 'Save' : 'Start';
+  $('cast-hint').textContent = '';
+  castChoices();
   step('step-details');
+}
+
+function backToLive() {
+  step('step-live');
+  renderGame();
 }
 
 function startLive(given) {
   let headers = given;
+  let cast;
   if (!headers) {
-    headers = {};
-    const form = new FormData($('details'));
-    for (const [k, v] of form.entries()) if (String(v).trim()) headers[k] = String(v).trim();
-    if (headers.Date) headers.Date = headers.Date.replace(/-/g, '.');
-    else headers.Date = pgnDate();
+    headers = readDetails();
+    cast = chosenCast();
+    if (cast && !(named(headers.White) && named(headers.Black))) {
+      $('cast-hint').textContent = 'Lichess needs the names of both players for a broadcast.';
+      return;
+    }
   }
   // Keep the id a test recording may already have started under.
   if (S.resume) {
@@ -452,6 +498,7 @@ function startLive(given) {
   S.game.sans = S.state?.sans || S.game.sans || [];
   S.game.live = true;
   S.game.corners = cornerFractions();
+  if (cast !== undefined) setCast(cast);
   saveGame();
   const overlay = $('overlay');
   overlay.replaceChildren();
@@ -459,11 +506,14 @@ function startLive(given) {
   g.setAttribute('class', 'live-grid');
   overlay.appendChild(g);
   S.liveGrid = g;
+  S.arrows = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  overlay.appendChild(S.arrows);
   drawGrid(g, S.corners);
   step('step-live');
   if (!board) board = new MiniBoard($('board-box'));
   renderGame();
   setStatus(S.state?.status || 'watching');
+  showCast();
   $('rec-badge').hidden = !S.recorder;
   $('demo-note').hidden = !S.demo;
   showBattery();
@@ -485,6 +535,7 @@ function onWorker(e) {
     S.recorder?.update({ pgn: pgnOf(S.game) });
   }
   renderGame();
+  showCast();
   if (S.sheet === 'fix') openFix();
   if (S.endAfterAnswer && !S.ask) {
     S.endAfterAnswer = false;
@@ -586,17 +637,20 @@ async function onNewGame() {
   if (S.autoResult) old.result = S.autoResult.result;
   old.live = false;
   S.autoResult = null;
-  S.game = { id: Date.now(), startedAt: Date.now(), headers: { ...old.headers, Date: pgnDate() }, sans: [], result: '*', live: true, corners: old.corners };
+  S.game = { ...freshGame(old), live: true, corners: old.corners };
   await saveGame(old);
   if (S.recorder) stopTestRecording(true, old).then(startTestRecording);
-  showAlert('New game. The last one is saved under Games.', [['Edit names', toDetails], ['OK', hideAlert]], 'newgame');
+  showCast();
+  showAlert(old.broadcast
+    ? 'New game. The last one is saved. Enter the names to broadcast this one.'
+    : 'New game. The last one is saved under Games.', [['Edit names', toDetails], ['OK', hideAlert]], 'newgame');
 }
 
 // Live screen --------------------------------------------------------------
 
 const STATUS = {
   calibrating: ['Checking the board', 'busy'],
-  watching: ['Watching', 'ok'],
+  watching: ['Watching', 'ok'], // followed by whose move it is
   busy: ['Hand over the board', 'busy'],
   waiting: ['Waiting for the move to finish', 'busy'],
   asking: ['Needs you', 'ask'],
@@ -604,7 +658,8 @@ const STATUS = {
 
 function setStatus(state) {
   const [text, kind] = STATUS[state] || [state, 'ok'];
-  $('status-text').textContent = text;
+  const turn = S.state?.turn && S.state.legal?.length ? `, ${S.state.turn === 'w' ? 'White' : 'Black'} to move` : '';
+  $('status-text').textContent = state === 'watching' ? text + turn : text;
   for (const d of [$('status-dot'), $('dim-dot')]) d.dataset.kind = kind;
 }
 
@@ -619,13 +674,7 @@ function renderGame() {
   const c = new Chess(S.state.fen);
   board.render(c.board(), S.state.lastMove);
   const list = $('moves');
-  list.replaceChildren();
-  const sans = S.state.sans;
-  for (let i = 0; i < sans.length; i += 2) {
-    const li = document.createElement('li');
-    li.textContent = `${sans[i]}${sans[i + 1] ? '  ' + sans[i + 1] : ''}`;
-    list.appendChild(li);
-  }
+  moveRows(list, S.state.sans, { open: Boolean(S.ask && !['takeback', 'replace'].includes(S.ask.reason)) });
   list.scrollTop = list.scrollHeight;
 }
 
@@ -681,9 +730,9 @@ function showAsk() {
   S.sheet = 'ask';
   const options = ev.options;
   const arrows = options.flatMap((o) => o.uci.map((u) => ({ from: u.slice(0, 2), to: u.slice(2, 4) })).slice(0, 1));
-  board?.showArrows(arrows);
+  showArrows(arrows);
   let title = 'Which move was played?';
-  let text = 'Tap the move. The arrows on the board match the buttons.';
+  let text = 'Tap it. The colors match the arrows in the picture.';
   let cancel = 'None of these';
   if (ev.reason === 'takeback') {
     title = `Take back ${S.state.sans[S.state.sans.length - 1]}?`;
@@ -701,13 +750,14 @@ function showAsk() {
   options.forEach((o, i) => {
     const b = document.createElement('button');
     b.className = 'option';
-    b.style.setProperty('--swatch', ['#2f7d55', '#2d6fb5', '#b5652d'][i % 3]);
+    b.style.setProperty('--swatch', ARROW_COLORS[i % ARROW_COLORS.length]);
     b.textContent = o.kind === 'takeback' ? 'Yes, take it back' : o.kind === 'replace' ? `Make it ${o.san.join(' ')}` : o.san.join(' then ');
     b.onclick = () => answer(i);
     box.appendChild(b);
   });
   $('sheet-cancel').textContent = cancel;
   $('sheet-cancel').onclick = () => answer(null);
+  $('sheet').classList.add('clear');
   $('sheet').hidden = false;
 }
 
@@ -721,7 +771,14 @@ function answer(index) {
 function closeSheet() {
   S.sheet = null;
   $('sheet').hidden = true;
-  board?.showArrows([]);
+  $('sheet').classList.remove('clear');
+  showArrows([]);
+}
+
+// The same arrows on the small board and on the camera picture.
+function showArrows(moves) {
+  board?.showArrows(moves);
+  if (S.arrows && S.corners) drawArrows(S.arrows, S.corners, moves.map((m, i) => ({ ...m, color: ARROW_COLORS[i % ARROW_COLORS.length] })));
 }
 
 // The fix-move picker: undo, or enter the move that was played.
@@ -773,6 +830,240 @@ async function showBattery() {
   }
 }
 
+// Broadcasting -------------------------------------------------------------
+
+const signedOut = () => Promise.reject(new LichessError('signin', 'Not signed in to Lichess.'));
+const caster = new Broadcaster({
+  push: (round, pgn) => (S.lichess ? pushGame(S.lichess.token, round, pgn) : signedOut()),
+  onChange: onCast,
+});
+const casts = new Map(); // game id -> how its broadcast is doing
+
+function cast(game) {
+  if (!game.broadcast) return;
+  const { pgn, moves } = broadcastPgn(game);
+  caster.set(game.id, { round: game.broadcast.round, pgn, moves, sent: game.broadcast.sent });
+}
+
+async function onCast(id, status) {
+  if (status.state !== 'sending') casts.set(id, status);
+  if (S.game?.id === id) {
+    showCast();
+    if (!$('gameover').hidden) castLine($('over-cast'), S.game);
+  }
+  if (S.viewing?.id === id) castLine($('game-cast'), S.viewing);
+  if (!status.pgn) return;
+  // Remember what Lichess has, so nothing is sent twice after a restart.
+  try {
+    const g = S.game?.id === id ? S.game : S.viewing?.id === id ? S.viewing : await games.get(id);
+    if (!g?.broadcast) return;
+    g.broadcast.sent = status.pgn;
+    if (g.stored) await games.put({ ...g });
+  } catch {
+    // Not saved: it is sent once more next time, which does no harm.
+  }
+}
+
+// How the broadcast is doing, in words. Kinds: ok, wait, bad.
+function castWords(game) {
+  const s = casts.get(game.id);
+  const held = game.live ? Math.min(game.broadcast.delay || 0, Math.ceil(game.sans.length / 2)) : 0;
+  switch (s?.state) {
+    case undefined:
+      return game.broadcast.sent === broadcastPgn(game).pgn ? ['On Lichess, up to date', 'ok'] : ['Sending to Lichess', 'ok'];
+    case 'sent':
+      return [held ? `On Lichess, ${held} move${held === 1 ? '' : 's'} behind` : 'On Lichess, up to date', 'ok'];
+    case 'short':
+      return [`Lichess kept ${s.kept} of ${s.moves} half-moves. Check the game there.`, 'bad'];
+    case 'offline':
+      return ['No connection to Lichess. The moves are kept and sent when it is back.', 'wait'];
+    case 'slow':
+      return ['Lichess asked for a short break. The moves are kept and sent after it.', 'wait'];
+    case 'signin':
+      return ['Lichess has signed this phone out. The moves are kept. Sign in again under Settings after the game.', 'bad'];
+    default:
+      return [`Not on Lichess: ${s.message}`, 'bad'];
+  }
+}
+
+function castLine(el, game, link = true) {
+  el.hidden = !game?.broadcast;
+  if (el.hidden) return;
+  const [text, kind] = castWords(game);
+  el.dataset.kind = kind;
+  el.textContent = text;
+  if (link && game.broadcast.url) {
+    const a = document.createElement('a');
+    a.href = game.broadcast.url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = 'Open the broadcast';
+    el.append(' ', a);
+  }
+}
+
+// No link while recording: leaving the page would stop the camera.
+const showCast = () => castLine($('cast'), S.game, false);
+
+function setCast(choice) {
+  const g = S.game;
+  const old = g.broadcast;
+  if (!choice) {
+    if (old) caster.drop(g.id);
+    casts.delete(g.id);
+    g.broadcast = null;
+    return;
+  }
+  const same = old && old.round === choice.round;
+  if (!same) casts.delete(g.id);
+  // Once Lichess has the game it is known by its id, so names may change.
+  g.broadcast = same && old.sent ? { ...choice, tags: { GameId: old.tags?.GameId || gameId(g) }, sent: old.sent } : choice;
+  S.lastRound = choice.round;
+  S.settings.delay = choice.delay;
+  settings.set('delay', choice.delay).catch(() => {});
+}
+
+// The next game at the same board. Names carry over for a rematch, but
+// not when they would be shown to the world unchecked.
+function freshGame(old) {
+  const headers = { ...old.headers, Date: pgnDate() };
+  if (old.broadcast) for (const k of ['White', 'Black', 'WhiteElo', 'BlackElo']) delete headers[k];
+  return { id: Date.now(), startedAt: Date.now(), headers, sans: [], result: '*' };
+}
+
+const option = (value, text, chosen = false) => new Option(text, value, chosen, chosen);
+
+// Rounds to choose from in the game details.
+async function castChoices() {
+  const box = $('cast-setup');
+  box.hidden = !S.lichess;
+  if (!S.lichess) return;
+  const now = S.game?.broadcast;
+  const select = $('cast-round');
+  select.replaceChildren(option('', 'Off'));
+  if (now) select.add(option(now.round, now.name, true));
+  $('cast-delay').value = String(now ? now.delay : S.settings.delay);
+  S.rounds = now ? [{ id: now.round, name: now.name, url: now.url }] : [];
+  S.pairings = null;
+  castRound();
+  try {
+    const rounds = await myRounds(S.lichess.token);
+    S.rounds = [...S.rounds, ...rounds.filter((r) => r.id !== now?.round)];
+    const chosen = select.value || (now ? '' : S.lastRound || '');
+    select.replaceChildren(option('', 'Off'), ...S.rounds.map((r) => option(r.id, r.name, r.id === chosen)));
+    if (!S.rounds.length) $('cast-hint').textContent = 'No open round found. Create a broadcast with a round on lichess.org first.';
+    if (select.value && select.value !== now?.round) castRound();
+  } catch (err) {
+    $('cast-hint').textContent = err.kind === 'signin'
+      ? 'Lichess has signed this phone out. Sign in again under Settings to broadcast.'
+      : 'Lichess can\'t be reached. You can record now and turn the broadcast on later under Details.';
+  }
+}
+
+// A round was picked: offer the games already in it.
+async function castRound() {
+  const id = $('cast-round').value;
+  $('cast-delay-row').hidden = !id;
+  $('cast-game-row').hidden = !id;
+  $('cast-hint').textContent = '';
+  const now = S.game?.broadcast;
+  const pick = $('cast-game');
+  S.pairings = null;
+  pick.disabled = false;
+  pick.replaceChildren(option('', 'Use the names above'));
+  castGame();
+  if (!id) return;
+  if (now?.round === id && now.sent) {
+    pick.replaceChildren(option('', 'This game'));
+    pick.disabled = true;
+    return;
+  }
+  try {
+    const list = await roundGames(S.lichess.token, id);
+    if ($('cast-round').value !== id) return;
+    S.pairings = list;
+    list.forEach(({ tags, started }, i) => pick.add(option(String(i), `${tags.Board ? `${tags.Board}: ` : ''}${tags.White} vs ${tags.Black}${started ? ' (started)' : ''}`)));
+    const mine = now?.round === id && now.tags?.White ? list.findIndex((g) => g.tags.White === now.tags.White && g.tags.Black === now.tags.Black) : -1;
+    if (mine >= 0) pick.value = String(mine);
+    castGame();
+  } catch {
+    // Without the list the names can still be typed.
+  }
+}
+
+// A game from the round fills in the details. Those Lichess goes by can't
+// be edited then, or it would take this for another game.
+function castGame() {
+  const picked = S.pairings?.[$('cast-game').value]?.tags;
+  const form = $('details');
+  for (const k of ['White', 'Black', 'WhiteElo', 'BlackElo', 'Event', 'Round', 'Board']) {
+    if (form[k].readOnly && !picked) form[k].value = '';
+    if (picked) form[k].value = picked[k] || '';
+    form[k].readOnly = Boolean(picked);
+  }
+}
+
+function chosenCast() {
+  const round = S.lichess && S.rounds?.find((r) => r.id === $('cast-round').value);
+  if (!round) return null;
+  return { round: round.id, name: round.name, url: round.url, delay: Number($('cast-delay').value), tags: { ...S.pairings?.[$('cast-game').value]?.tags } };
+}
+
+// Games Lichess doesn't have in full yet, from before the app was closed.
+async function sendWaiting() {
+  try {
+    for (const g of await games.all()) if (g.broadcast && g.id !== S.game?.id) cast(g);
+  } catch {
+    // Storage blocked: nothing kept, nothing to send.
+  }
+}
+
+// Signing in to Lichess leaves the page and comes back to it.
+async function backFromLichess() {
+  const { search, origin, pathname } = location;
+  try {
+    const got = await finishSignIn(search);
+    if (!got) return;
+    S.lichess = got;
+    await settings.set('lichess', got).catch(() => {});
+    toast(`Signed in to Lichess as ${got.user}`, 4000);
+  } catch (err) {
+    toast(err.kind === 'offline' ? 'Lichess did not answer. Try signing in again.' : err.message, 5000);
+  }
+  history.replaceState(history.state, '', origin + pathname);
+  openSettings();
+}
+
+function showSignIn() {
+  const b = $('lichess-sign');
+  b.textContent = S.lichess ? 'Sign out' : 'Sign in';
+  b.onclick = S.lichess ? leaveLichess : goToLichess;
+  $('lichess-text').textContent = S.lichess
+    ? `Signed in as ${S.lichess.user}. Pick a broadcast round when you enter the game details.`
+    : 'Sign in to send games to your broadcast while they are played. Squarecast can then read and change your studies and broadcasts, and nothing else on your account.';
+}
+
+async function goToLichess() {
+  try {
+    location.href = await signInUrl(location.origin + location.pathname);
+  } catch {
+    toast('Signing in needs a secure (https) page and storage turned on.', 5000);
+  }
+}
+
+async function leaveLichess() {
+  const { token } = S.lichess;
+  S.lichess = null;
+  await settings.set('lichess', null).catch(() => {});
+  showSignIn();
+  try {
+    await signOut(token);
+    toast('Signed out');
+  } catch {
+    toast('Signed out here. Lichess could not be told; you can revoke access in your account there.', 6000);
+  }
+}
+
 // Ending, export, library --------------------------------------------------
 
 function pgnOf(game) {
@@ -781,6 +1072,7 @@ function pgnOf(game) {
 
 async function saveGame(game = S.game) {
   if (!game || S.demo) return;
+  cast(game);
   try {
     if (!game.sans.length) {
       // Every move was taken back; don't leave an old copy behind.
@@ -807,14 +1099,18 @@ async function offerResume() {
     const g = recent.sort((a, b) => b.updatedAt - a.updatedAt)[0];
     if (!g || $('home').hidden) return;
     const h = g.headers || {};
-    $('resume-text').textContent = `${h.White || 'White'} vs ${h.Black || 'Black'} stopped after ${g.sans.length} moves.`;
+    const n = Math.ceil(g.sans.length / 2);
+    $('resume-text').textContent = `${h.White || 'White'} vs ${h.Black || 'Black'} was still being recorded, at move ${n}.`;
     $('resume-go').onclick = () => {
       S.resume = g;
       startSetup(false);
     };
     $('resume-no').onclick = async () => {
-      await games.put({ ...g, live: false });
+      const done = { ...g, live: false };
+      await games.put(done);
+      cast(done); // moves held back from viewers can go out now
       box.hidden = true;
+      showHomeSheet();
     };
     box.hidden = false;
   } catch {
@@ -847,12 +1143,14 @@ function showGameOver() {
   show('gameover');
   const g = S.game;
   const decided = finished(g);
-  $('gameover-text').textContent = decided ? `Result ${g.result}.` : 'Choose the result.';
+  $('gameover-text').textContent = decided ? { '1-0': 'White won', '0-1': 'Black won', '1/2-1/2': 'Draw' }[g.result] : 'Choose the result';
   for (const b of document.querySelectorAll('[data-result]')) b.classList.toggle('chosen', b.dataset.result === g.result);
-  $('pgn').textContent = pgnOf(g);
+  drawSheet($('over-sheet'), g);
+  castLine($('over-cast'), g);
+  $('keep-going').hidden = !S.worker || Boolean(S.demo);
   const last = g.sans[g.sans.length - 1];
   $('trim').hidden = !last;
-  $('trim').textContent = `Remove the last move (${last})`;
+  $('trim').textContent = `Remove the last move, ${last}`;
   recordingFiles(g.id, 'x').then((files) => ($('export-recording').hidden = files.length === 0)).catch(() => {});
 }
 
@@ -868,6 +1166,83 @@ async function trimLast() {
   S.game.sans = S.game.sans.slice(0, -1);
   await saveGame();
   showGameOver();
+}
+
+// Names, details and the result can be put right afterwards.
+function openEdit(game) {
+  S.editing = { game, from: $('gameover').hidden ? 'game-view' : 'gameover', result: game.result };
+  $('edit-home').appendChild($('details'));
+  fillDetails(game.headers);
+  chooseEditResult(game.result);
+  show('edit');
+}
+
+function chooseEditResult(result) {
+  S.editing.result = result;
+  for (const b of document.querySelectorAll('[data-edit-result]')) b.classList.toggle('chosen', b.dataset.editResult === result);
+}
+
+async function saveEdit() {
+  const { game, result } = S.editing;
+  const headers = readDetails();
+  if (game.broadcast && !(named(headers.White) && named(headers.Black))) {
+    toast('This game is on a broadcast, so it needs both names.', 4000);
+    return;
+  }
+  game.headers = headers;
+  game.result = result;
+  // Lichess knows the game by its id once it has it.
+  if (game.broadcast?.sent) game.broadcast.tags = { GameId: game.broadcast.tags?.GameId || gameId(game) };
+  await saveGame(game);
+  closeEdit();
+}
+
+function closeEdit() {
+  const { game, from } = S.editing;
+  S.editing = null;
+  if (from === 'gameover') showGameOver();
+  else openGame(game.id);
+}
+
+// End game was tapped too early. The camera and the recognizer are still
+// there, so go on where it stopped.
+function keepGoing() {
+  S.autoResult = null;
+  S.game.result = '*';
+  S.game.live = true;
+  // Moves may have been trimmed here; the recognizer still has them all.
+  S.game.sans = S.state?.sans || S.game.sans;
+  saveGame();
+  show('stage');
+  step('step-live');
+  screen.on();
+  S.pump = new FramePump(S.source, S.worker, { fps: S.settings.fps });
+  S.pump.start();
+  renderGame();
+  showCast();
+}
+
+// The home screen shows what comes out: the latest game, or a famous one
+// before there is any.
+const SAMPLE = {
+  headers: { White: 'Paul Morphy', Black: 'Duke Karl, Count Isouard', Event: 'Paris Opera', Date: '1858' },
+  sans: 'e4 e5 Nf3 d6 d4 Bg4 dxe5 Bxf3 Qxf3 dxe5 Bc4 Nf6 Qb3 Qe7 Nc3 c6 Bg5 b5 Nxb5 cxb5 Bxb5+ Nbd7 O-O-O Rd8 Rxd7 Rxd7 Rd1 Qe6 Bxd7+ Nxd7 Qb8+ Nxb8 Rd8#'.split(' '),
+  result: '1-0',
+};
+
+async function showHomeSheet() {
+  let game = SAMPLE;
+  try {
+    const mine = (await games.all()).filter((g) => g.sans?.length > 1 && !g.live).sort((a, b) => b.id - a.id)[0];
+    if (mine) game = mine;
+  } catch {
+    // No storage, no games.
+  }
+  S.homeGame = game.id || null;
+  const box = $('home-sheet');
+  box.classList.toggle('mine', Boolean(game.id));
+  drawSheet(box.querySelector('.paper'), game, { recent: 18 });
+  box.querySelector('figcaption').textContent = game.id ? 'The last game you recorded' : 'What you get, shown with a famous game';
 }
 
 function fileName(game) {
@@ -975,9 +1350,8 @@ async function newGameSameSetup() {
     startSetup(true);
     return;
   }
-  S.game = { id: Date.now(), startedAt: Date.now(), headers: { ...S.game.headers, Date: pgnDate() }, sans: [], result: '*' };
+  S.game = freshGame(S.game);
   S.state = null;
-  $('details').reset();
   show('stage');
   screen.on();
   toCheck();
@@ -1008,6 +1382,7 @@ function leaveStage() {
   S.corners = null;
   S.frame = null;
   S.liveGrid = null;
+  S.arrows = null;
   show('home');
 }
 
@@ -1026,18 +1401,22 @@ async function renderLibrary() {
     const li = document.createElement('li');
     const b = document.createElement('button');
     const h = g.headers || {};
-    b.innerHTML = '';
-    const title = document.createElement('strong');
-    title.textContent = `${h.White || 'White'} vs ${h.Black || 'Black'}`;
-    const meta = document.createElement('span');
-    meta.className = 'muted';
-    meta.textContent = `${h.Date || ''} · ${Math.ceil((g.sans || []).length / 2)} moves · ${g.result || '*'}${h.Event ? ' · ' + h.Event : ''}`;
-    b.append(title, meta);
+    const line = (cls, text) => {
+      const e = document.createElement('span');
+      e.className = cls;
+      e.textContent = text;
+      b.appendChild(e);
+    };
+    const n = Math.ceil((g.sans || []).length / 2);
+    line('players', `${h.White || 'White'} vs ${h.Black || 'Black'}`);
+    line('score', finished(g) ? g.result.replace('1/2-1/2', '½-½') : '');
+    line('muted', [(h.Date || '').replace(/\./g, '-'), `${n} move${n === 1 ? '' : 's'}`, h.Event].filter(Boolean).join(', '));
     b.onclick = () => openGame(g.id);
     li.appendChild(b);
     list.appendChild(li);
   }
   $('library-empty').hidden = shown.length > 0;
+  $('library-empty').textContent = q ? 'No game matches that.' : 'Games you record are kept here, on this phone.';
   $('export-all').hidden = all.length === 0;
 }
 
@@ -1047,7 +1426,8 @@ async function openGame(id) {
   S.viewing = g;
   show('game-view');
   $('game-title').textContent = `${g.headers.White || 'White'} vs ${g.headers.Black || 'Black'}`;
-  $('game-pgn').textContent = pgnOf(g);
+  drawSheet($('game-sheet'), g);
+  castLine($('game-cast'), g);
   recordingFiles(g.id, 'x').then((f) => ($('game-recording').hidden = f.length === 0)).catch(() => {});
 }
 
@@ -1057,6 +1437,7 @@ async function openSettings() {
   $('set-recording').disabled = !TestRecorder.supported;
   $('set-lock').checked = S.settings.lock;
   $('set-fps').value = String(S.settings.fps);
+  showSignIn();
 }
 
 async function loadSettings() {
@@ -1065,6 +1446,8 @@ async function loadSettings() {
     S.settings.lock = await settings.get('lock', false);
     S.settings.fps = await settings.get('fps', 10);
     S.settings.corners = await settings.get('corners', null);
+    S.settings.delay = await settings.get('delay', 2);
+    S.lichess = await settings.get('lichess', null);
   } catch {
     // Private mode or blocked storage: defaults.
   }
@@ -1090,6 +1473,17 @@ function wire() {
   $('to-live').onclick = () => startLive();
   $('undo').onclick = () => S.worker?.postMessage({ type: 'undo' });
   $('fix').onclick = openFix;
+  $('edit-live').onclick = toDetails;
+  $('cast-round').onchange = castRound;
+  $('cast-game').onchange = castGame;
+  $('over-edit').onclick = () => openEdit(S.game);
+  $('game-edit').onclick = () => openEdit(S.viewing);
+  $('edit-save').onclick = saveEdit;
+  $('edit-cancel').onclick = closeEdit;
+  for (const b of document.querySelectorAll('[data-edit-result]')) b.onclick = () => chooseEditResult(b.dataset.editResult);
+  $('details').onsubmit = (e) => e.preventDefault();
+  $('keep-going').onclick = keepGoing;
+  $('home-sheet').onclick = () => S.homeGame && openGame(S.homeGame);
   $('dim-on').onclick = () => ($('dim').hidden = false);
   $('dim').onclick = () => ($('dim').hidden = true);
   $('end-game').onclick = () => endGame(S.autoResult ? S.autoResult.result : null);
@@ -1116,6 +1510,7 @@ function wire() {
   $('game-recording').onclick = () => shareRecording(S.viewing);
   $('game-delete').onclick = async () => {
     if (!confirm('Delete this game from this phone?')) return;
+    caster.drop(S.viewing.id);
     await games.remove(S.viewing.id);
     await recordings.remove(S.viewing.id);
     openLibrary();
@@ -1136,13 +1531,15 @@ function wire() {
 }
 
 wire();
-loadSettings();
 persist();
 offerResume();
+showHomeSheet();
+loadSettings().then(backFromLichess).then(sendWaiting);
+window.addEventListener('online', () => caster.wake());
 window.addEventListener('popstate', onBack);
 document.addEventListener('visibilitychange', onReturn);
 window.addEventListener('beforeunload', (e) => {
-  if (live() && !S.demo && S.game?.sans.length) e.preventDefault();
+  if (recording() && !S.demo && S.game.sans.length) e.preventDefault();
 });
 // Recognition answers every frame. If it goes quiet, start it again.
 setInterval(() => {

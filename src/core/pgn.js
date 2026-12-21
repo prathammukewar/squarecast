@@ -4,15 +4,17 @@
 const ROSTER = ['Event', 'Site', 'Date', 'Round', 'White', 'Black', 'Result'];
 export const RESULTS = ['1-0', '0-1', '1/2-1/2', '*'];
 
-export function formatPgn({ headers = {}, moves = [], result = '*', startPly = 0, fen = null, width = 80 }) {
+// roster: write the seven standard tags even when they are unknown.
+export function formatPgn({ headers = {}, moves = [], result = '*', startPly = 0, fen = null, width = 80, roster = true }) {
   if (!RESULTS.includes(result)) throw new Error(`Unknown result ${result}`);
-  const tags = { Event: '?', Site: '?', Date: '????.??.??', Round: '?', White: '?', Black: '?', ...headers, Result: result };
+  const unknown = roster ? { Event: '?', Site: '?', Date: '????.??.??', Round: '?', White: '?', Black: '?' } : {};
+  const tags = { ...unknown, ...headers, Result: result };
   if (fen) {
     tags.SetUp = '1';
     tags.FEN = fen;
   }
   const lines = [];
-  for (const key of ROSTER) lines.push(tag(key, tags[key]));
+  for (const key of ROSTER) if (tags[key] !== undefined) lines.push(tag(key, tags[key]));
   for (const [key, value] of Object.entries(tags)) {
     if (!ROSTER.includes(key) && value !== undefined && value !== null && value !== '') lines.push(tag(key, value));
   }

@@ -6,7 +6,7 @@ const NS = 'http://www.w3.org/2000/svg';
 // Solid glyphs for both colors (the outline ones are hard to read small);
 // the trailing U+FE0E asks for text, not emoji, presentation.
 const GLYPH = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
-export const ARROW_COLORS = ['#2f7d55', '#2d6fb5', '#b5652d'];
+export const ARROW_COLORS = ['#c2410c', '#2563c9', '#7a3fb0'];
 
 function el(name, attrs = {}, parent) {
   const e = document.createElementNS(NS, name);

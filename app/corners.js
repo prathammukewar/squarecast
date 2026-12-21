@@ -46,6 +46,32 @@ export function drawGrid(group, corners, { labels = false, tint = null } = {}) {
   }
 }
 
+// Arrows on the camera picture itself, one per move to choose between.
+// corners: a1, h1, h8, a8. moves: [{ from, to, color }].
+export function drawArrows(group, corners, moves) {
+  group.replaceChildren();
+  if (!moves.length) return;
+  const H = solveHomography([[0, 0], [8, 0], [8, 8], [0, 8]], corners);
+  const at = (sq) => applyHomography(H, sq.charCodeAt(0) - 96.5, sq.charCodeAt(1) - 48.5);
+  const side = Math.hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]) / 8;
+  for (const { from, to, color } of moves) {
+    const [x1, y1] = at(from);
+    const [x2, y2] = at(to);
+    const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+    const [ux, uy] = [(x2 - x1) / len, (y2 - y1) / len];
+    const head = Math.min(0.5 * side, len * 0.6);
+    const wide = head * 0.5;
+    const [bx, by] = [x2 - ux * head, y2 - uy * head];
+    const line = { x1, y1, x2: bx, y2: by, 'stroke-linecap': 'round' };
+    const tip = [[x2, y2], [bx - uy * wide, by + ux * wide], [bx + uy * wide, by - ux * wide]].map((p) => p.join()).join(' ');
+    // A light edge keeps it readable on dark and on light squares.
+    el('line', { ...line, stroke: '#fff', 'stroke-width': 0.22 * side }, group);
+    el('polygon', { points: tip, fill: '#fff', stroke: '#fff', 'stroke-width': 0.1 * side, 'stroke-linejoin': 'round' }, group);
+    el('line', { ...line, stroke: color, 'stroke-width': 0.13 * side }, group);
+    el('polygon', { points: tip, fill: color }, group);
+  }
+}
+
 export class CornerEditor {
   // svg: overlay <svg> whose viewBox is the frame size; video: the camera
   // <video> under it (for the magnifier).

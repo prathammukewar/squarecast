@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#14171a">
+<meta name="theme-color" content="#f5f7f5">
 <meta name="description" content="Record over-the-board chess games with a phone on a stand.">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>Squarecast</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png" type="image/png">
@@ -18,45 +18,54 @@
 <main id="app">
 
 <section id="home" class="screen">
-  <header class="home-head">
-    <img src="icons/icon-192.png" alt="" class="logo" width="56" height="56">
-    <h1>Squarecast</h1>
-    <p class="lede">Put a phone on a stand over a chessboard. It records the game as you play.</p>
+  <header class="top">
+    <img src="icons/icon-192.png" alt="" width="28" height="28">
+    <span class="name">Squarecast</span>
+    <button id="open-library" class="text">Games</button>
+    <button id="open-settings" class="text">Settings</button>
   </header>
-  <div id="resume" class="resume" hidden>
-    <p id="resume-text"></p>
-    <div class="row"><button id="resume-go" class="primary">Pick it up again</button><button id="resume-no">It is finished</button></div>
-  </div>
-  <div class="stack">
-    <button id="start-camera" class="primary big">Record a game</button>
-    <button id="start-demo" class="big">Try it on a demo board</button>
+  <div class="intro">
+    <h1>A phone on a stand writes down the game</h1>
+    <p class="lede">Play on your own board and pieces. It works out each move from the camera, and asks you when it can't be sure.</p>
+    <div id="resume" class="note" hidden>
+      <p id="resume-text"></p>
+      <div class="row"><button id="resume-go" class="primary">Pick it up again</button><button id="resume-no">It is finished</button></div>
+    </div>
     <div class="row">
-      <button id="open-library">Games</button>
-      <button id="open-settings">Settings</button>
+      <button id="start-camera" class="primary">Record a game</button>
+      <button id="start-demo">Try a demo board</button>
     </div>
     <p id="home-error" class="error" hidden></p>
   </div>
+  <figure id="home-sheet" class="home-sheet">
+    <div class="paper"></div>
+    <figcaption></figcaption>
+  </figure>
   <div class="faq">
     <details>
       <summary>Does any video leave my phone?</summary>
-      <p>No. The camera picture is read on the phone and thrown away. Only the moves are kept, and they stay on the phone unless you share them.</p>
+      <p>No. The camera picture is read on the phone and thrown away. Only the moves are kept, and they stay on the phone unless you share or broadcast them.</p>
     </details>
     <details>
       <summary>Which phones work?</summary>
       <p>A recent iPhone or Android phone with Safari or Chrome. Plug it in for long games. A stand that holds the phone above the board, or above White's side looking down, works best.</p>
     </details>
     <details>
-      <summary>Can I use it at a rated tournament?</summary>
-      <p>The phone is organizer equipment: set it up with the tournament director's approval, and players never touch it. Rules about electronic devices are written for players, but check with your director before using it at a rated event.</p>
-    </details>
-    <details>
       <summary>How does it know the moves?</summary>
       <p>It never tries to recognize the pieces. It knows the starting position, so after each move it only has to work out which legal move explains what changed on the board. When two moves look alike it asks you.</p>
+    </details>
+    <details>
+      <summary>Can people follow the game online?</summary>
+      <p>Yes, on Lichess. Create a broadcast with a round on lichess.org, sign in here under Settings, and pick the round when you enter the game details. Viewers can be kept a few moves behind.</p>
+    </details>
+    <details>
+      <summary>Can I use it at a rated tournament?</summary>
+      <p>The phone is organizer equipment: set it up with the tournament director's approval, and players never touch it. Players still keep their own scoresheets. Rules about electronic devices are written for players, but check with your director before using it at a rated event.</p>
     </details>
   </div>
 </section>
 
-<section id="stage" class="screen" hidden>
+<section id="stage" class="screen dark" hidden>
   <div class="viewer" id="viewer">
     <video id="video" playsinline muted autoplay></video>
     <svg id="overlay" preserveAspectRatio="xMidYMid meet"></svg>
@@ -74,7 +83,7 @@
 
     <div id="step-corners" class="step" hidden>
       <h2>Mark the corners</h2>
-      <p>Tap the four outer corners of the squares, not the border. Drag a corner to adjust it.</p>
+      <p>Tap the four outer corners of the squares, not the border. Drag a corner to adjust it. A small miss is corrected for you.</p>
       <p id="corner-hint" class="hint"></p>
       <div class="row end"><button id="clear-corners">Start over</button><button id="to-orient" class="primary" disabled>Next</button></div>
     </div>
@@ -93,48 +102,59 @@
 
     <div id="step-details" class="step" hidden>
       <h2>Game details</h2>
-      <p>All optional. They go into the PGN.</p>
-      <form id="details" class="details">
-        <label>White <input name="White" autocomplete="off"></label>
-        <label>Black <input name="Black" autocomplete="off"></label>
-        <label>White rating <input name="WhiteElo" inputmode="numeric" autocomplete="off"></label>
-        <label>Black rating <input name="BlackElo" inputmode="numeric" autocomplete="off"></label>
-        <label>Event <input name="Event" autocomplete="off"></label>
-        <label>Round <input name="Round" autocomplete="off"></label>
-        <label>Board <input name="Board" inputmode="numeric" autocomplete="off"></label>
-        <label>Date <input name="Date" type="date"></label>
-        <label>Time control <input name="TimeControl" placeholder="e.g. 1800+30" autocomplete="off"></label>
-      </form>
+      <p class="muted">You can fill these in later too.</p>
+      <div id="details-home">
+        <form id="details" class="boxes form">
+          <label class="box w8"><span class="box-label">White</span><input name="White" autocomplete="off" autocapitalize="words" enterkeyhint="next"></label>
+          <label class="box w4"><span class="box-label">Rating</span><input name="WhiteElo" inputmode="numeric" autocomplete="off"></label>
+          <label class="box w8"><span class="box-label">Black</span><input name="Black" autocomplete="off" autocapitalize="words" enterkeyhint="next"></label>
+          <label class="box w4"><span class="box-label">Rating</span><input name="BlackElo" inputmode="numeric" autocomplete="off"></label>
+          <label class="box w8"><span class="box-label">Event</span><input name="Event" autocomplete="off" autocapitalize="words"></label>
+          <label class="box w4"><span class="box-label">Time control</span><input name="TimeControl" placeholder="90+30" autocomplete="off"></label>
+          <label class="box w3"><span class="box-label">Round</span><input name="Round" autocomplete="off"></label>
+          <label class="box w3"><span class="box-label">Board</span><input name="Board" inputmode="numeric" autocomplete="off"></label>
+          <label class="box w6"><span class="box-label">Date</span><input name="Date" type="date"></label>
+        </form>
+      </div>
+      <div id="cast-setup" class="boxes form" hidden>
+        <label class="box w12"><span class="box-label">Lichess broadcast</span><select id="cast-round"></select></label>
+        <label id="cast-game-row" class="box w8" hidden><span class="box-label">Game in this round</span><select id="cast-game"></select></label>
+        <label id="cast-delay-row" class="box w4" hidden><span class="box-label">Viewers behind</span><select id="cast-delay">
+          <option value="0">Not behind</option><option value="1">1 move</option><option value="2" selected>2 moves</option><option value="3">3 moves</option><option value="5">5 moves</option><option value="10">10 moves</option></select></label>
+      </div>
+      <p id="cast-hint" class="hint"></p>
       <div class="row end"><button id="to-live" class="primary">Start</button></div>
     </div>
 
     <div id="step-live" class="step" hidden>
       <div class="status-bar">
-        <span id="status-dot" class="dot"></span><span id="status-text">Watching</span>
+        <span id="status-dot" class="dot"></span><span id="status-text" role="status">Watching</span>
         <span class="spacer"></span>
-        <span id="rec-badge" class="badge" hidden>Test recording</span>
+        <span id="rec-badge" class="recording" hidden>Test recording</span>
         <span id="battery" class="muted"></span>
       </div>
-      <p id="demo-note" class="muted" hidden>This is a pretend camera playing a game. Watch the moves appear on the right as the hands make them.</p>
-      <div id="alert" class="alert" hidden></div>
+      <p id="cast" class="cast" hidden></p>
+      <p id="demo-note" class="muted" hidden>This is a pretend camera playing a game. The moves are written down as the hands make them.</p>
+      <div id="alert" class="note alert" role="alert" hidden></div>
       <div class="live-body">
         <div id="board-box" class="board-box"></div>
         <ol id="moves" class="moves"></ol>
       </div>
-      <div id="chip" class="chip" hidden></div>
+      <div id="chip" class="note chip" hidden></div>
       <div class="row tools">
         <button id="undo">Undo</button>
         <button id="fix">Fix move</button>
+        <button id="edit-live">Details</button>
         <button id="dim-on">Dim</button>
-        <button id="end-game" class="primary">End game</button>
       </div>
+      <button id="end-game" class="wide">End game</button>
     </div>
 
   </div>
 </section>
 
-<div id="sheet" class="sheet" hidden>
-  <div class="sheet-body">
+<div id="sheet" class="sheet dark" hidden>
+  <div class="sheet-body" role="dialog" aria-labelledby="sheet-title">
     <h2 id="sheet-title"></h2>
     <p id="sheet-text"></p>
     <p id="sheet-more" class="muted"></p>
@@ -144,65 +164,90 @@
 </div>
 
 <section id="gameover" class="screen" hidden>
-  <h2>Game over</h2>
-  <p id="gameover-text"></p>
-  <div class="row results">
+  <header class="top"><h2 class="name">Game over</h2><button id="done" class="text">Done</button></header>
+  <p id="gameover-text" class="muted"></p>
+  <div class="results">
     <button data-result="1-0">1-0</button>
     <button data-result="1/2-1/2">½-½</button>
     <button data-result="0-1">0-1</button>
   </div>
-  <pre id="pgn" class="pgn"></pre>
-  <button id="trim" class="quiet" hidden>Remove the last move</button>
-  <div class="stack">
+  <div id="over-sheet" class="paper"></div>
+  <p id="over-cast" class="cast" hidden></p>
+  <div class="row">
     <button id="analyze" class="primary">Analyze on Lichess</button>
-    <div class="row">
-      <button id="copy">Copy PGN</button>
-      <button id="download">Download .pgn</button>
-      <button id="share">Share replay link</button>
-    </div>
+    <button id="new-game">Next game, same setup</button>
+  </div>
+  <div class="actions">
+    <button id="share">Share replay link</button>
+    <button id="copy">Copy PGN</button>
+    <button id="download">Download PGN</button>
+    <button id="over-edit">Edit names and details</button>
+    <button id="trim" hidden>Remove the last move</button>
     <button id="export-recording" hidden>Share test recording</button>
-    <div class="row">
-      <button id="new-game">New game, same setup</button>
-      <button id="done">Done</button>
-    </div>
+    <button id="keep-going" hidden>Go on recording this game</button>
   </div>
 </section>
 
 <section id="library" class="screen" hidden>
-  <div class="row"><h2 class="grow">Games</h2><button id="library-back">Back</button></div>
-  <input id="search" type="search" placeholder="Search by player or event" autocomplete="off">
+  <header class="top"><h2 class="name">Games</h2><button id="library-back" class="text">Back</button></header>
+  <input id="search" type="search" placeholder="Search" aria-label="Search by player or event" autocomplete="off">
   <ul id="game-list" class="game-list"></ul>
-  <p id="library-empty" class="muted" hidden>No games yet.</p>
+  <p id="library-empty" class="muted" hidden></p>
   <button id="export-all">Download all as one PGN</button>
 </section>
 
 <section id="game-view" class="screen" hidden>
-  <div class="row"><h2 id="game-title" class="grow"></h2><button id="game-back">Back</button></div>
-  <pre id="game-pgn" class="pgn"></pre>
-  <div class="stack">
-    <button id="game-analyze" class="primary">Analyze on Lichess</button>
-    <div class="row">
-      <button id="game-copy">Copy PGN</button>
-      <button id="game-download">Download .pgn</button>
-      <button id="game-share">Share replay link</button>
-    </div>
+  <header class="top"><h2 id="game-title" class="name"></h2><button id="game-back" class="text">Back</button></header>
+  <div id="game-sheet" class="paper"></div>
+  <p id="game-cast" class="cast" hidden></p>
+  <div class="row"><button id="game-analyze" class="primary">Analyze on Lichess</button></div>
+  <div class="actions">
+    <button id="game-share">Share replay link</button>
+    <button id="game-copy">Copy PGN</button>
+    <button id="game-download">Download PGN</button>
+    <button id="game-edit">Edit names and details</button>
     <button id="game-recording" hidden>Share test recording</button>
     <button id="game-delete" class="danger">Delete game</button>
   </div>
 </section>
 
+<section id="edit" class="screen" hidden>
+  <header class="top"><h2 class="name">Names and details</h2></header>
+  <div id="edit-home"></div>
+  <div class="results" id="edit-result">
+    <button data-edit-result="1-0">1-0</button>
+    <button data-edit-result="1/2-1/2">½-½</button>
+    <button data-edit-result="0-1">0-1</button>
+  </div>
+  <div class="row end"><button id="edit-cancel">Cancel</button><button id="edit-save" class="primary">Save</button></div>
+</section>
+
 <section id="settings" class="screen" hidden>
-  <div class="row"><h2 class="grow">Settings</h2><button id="settings-back">Back</button></div>
-  <label class="toggle"><input type="checkbox" id="set-recording"> Test recording
-    <span class="muted">Save the camera video on this phone with each game, so it can be replayed through the recognition code later. Off unless you turn it on. Files leave the phone only if you share them.</span></label>
-  <label class="toggle"><input type="checkbox" id="set-lock"> Lock exposure and color
-    <span class="muted">Ask the camera to stop adjusting once the board is framed, where the phone allows it.</span></label>
-  <label class="field">Frames per second
-    <select id="set-fps"><option>5</option><option>8</option><option selected>10</option><option>15</option></select></label>
+  <header class="top"><h2 class="name">Settings</h2><button id="settings-back" class="text">Back</button></header>
+  <div class="setting">
+    <span class="setting-name">Lichess</span>
+    <button id="lichess-sign"></button>
+    <p id="lichess-text" class="muted"></p>
+  </div>
+  <label class="setting">
+    <span class="setting-name">Test recording</span>
+    <input type="checkbox" id="set-recording">
+    <span class="muted">Saves the camera video on this phone with each game, so it can be replayed through the recognition code later. It leaves the phone only if you share it.</span>
+  </label>
+  <label class="setting">
+    <span class="setting-name">Lock exposure and color</span>
+    <input type="checkbox" id="set-lock">
+    <span class="muted">Asks the camera to stop adjusting once the board is framed, where the phone allows it.</span>
+  </label>
+  <label class="setting">
+    <span class="setting-name">Frames per second</span>
+    <select id="set-fps"><option>5</option><option>8</option><option selected>10</option><option>15</option></select>
+    <span class="muted">Fewer saves battery. More helps in fast blitz.</span>
+  </label>
 </section>
 
 <div id="dim" class="dim" hidden><span id="dim-dot" class="dot"></span><span class="dim-hint">Tap to wake</span></div>
-<div id="toast" class="toast" hidden></div>
+<div id="toast" class="toast" role="status" hidden></div>
 
 </main>
 <script type="module" src="app/app.js"></script>
