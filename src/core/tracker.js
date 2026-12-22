@@ -35,6 +35,7 @@ export const TRACKER_DEFAULTS = {
   absorbAfterMs: 1000, // changes that keep every square's occupancy are accepted as adjustments
   nudgeAskAfterMs: 1000, // a move that fits apart from nudged pieces becomes a question
   castlingHoldMs: 3000, // a rook beside its king may be castling half done
+  wildNoise: 8, // usual is under 3; a knocked camera gives 4 to 5
   askAfterMs: 6000, // a board that stays part way through something becomes a question
   mismatchAfterMs: 12000, // total time the board has disagreed with the record
   unsureChange: -2, // a square this close to "changed" keeps its old picture
@@ -134,9 +135,9 @@ export class Tracker {
   }
 
   // Evidence for what changed since picture `ref`, which showed `seen`.
-  #observe(snap, ref = this.ref, seen = this.seen) {
+  #observe(snap, ref = this.ref, seen = this.seen, moves = 1) {
     const cmp = compare(this.warp, snap, ref);
-    const { llr, noise } = changeEvidence(cmp.d, cmp.occluded, this.params);
+    const { llr, noise } = changeEvidence(cmp.d, cmp.occluded, this.params, moves);
     const trusted = new Uint8Array(64);
     for (let sq = 0; sq < 64; sq++) trusted[sq] = !cmp.occluded[sq] && llr[sq] < 0 ? 1 : 0;
     const occ = this.model.classify(snap, seen.occ, trusted);
@@ -296,7 +297,10 @@ export class Tracker {
     const { obs } = look;
     snap = look.snap;
     const nothing = scoreCandidate(this.#candidates('none'), obs, p);
-    if (nothing.fits && !this.#faintMove(obs)) {
+    // When the whole picture is different, small changes drown in it. Then
+    // "nothing moved" takes more: every square has to look the part.
+    const drowned = obs.noise > p.wildNoise && this.#disagreements(snap, occupancyOf(this.chess)).length > 0;
+    if (nothing.fits && !drowned && !this.#faintMove(obs)) {
       // Nothing moved. Follow slow lighting changes on the squares that
       // are plainly the same.
       obs.unsure = obs.llr.map((x, sq) => (nothing.cand.states[sq] === SAME && x > p.unsureChange ? 1 : 0));
@@ -545,7 +549,7 @@ export class Tracker {
 
     // First look again from the last picture we were sure of. An arm may
     // have left, or a second move made the first one plain.
-    const base = this.#observe(snap);
+    const base = this.#observe(snap, this.ref, this.seen, 1 + q.steps);
     const nothing = scoreCandidate(this.#candidates('none'), base, p);
     // Once moves were seen, "nothing happened" means they were all taken
     // back, and then every square has to look the part.

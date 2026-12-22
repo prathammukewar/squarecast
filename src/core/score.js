@@ -36,15 +36,17 @@ export const DEFAULTS = {
 // change of the board (most squares don't change between two still
 // frames), then mapped to a log-likelihood ratio and clipped so that one
 // square can't outvote the rest.
-export function changeEvidence(d, occluded, params = DEFAULTS) {
+// moves: how many were played between the two pictures, as far as known.
+export function changeEvidence(d, occluded, params = DEFAULTS, moves = 1) {
   const visible = [];
   for (let sq = 0; sq < 64; sq++) if (!occluded[sq]) visible.push(d[sq]);
   visible.sort((a, b) => a - b);
-  // Normally most squares are unchanged and the middle one shows the noise.
-  // Against an old picture half the board may have changed, and then the
-  // middle one is a change: the quietest quarter keeps that in check.
-  const at = (share) => (visible.length ? visible[Math.floor(visible.length * share)] : 1);
-  const noise = Math.max(Math.min(at(0.5), 1.6 * at(0.25)), 2.5);
+  // The middle one of the unchanged squares shows the noise. After one
+  // move that is nearly all of them. Against an old picture up to three
+  // more have changed with every move, and those must not be taken for it.
+  const same = visible.length - Math.min(3 * (moves - 1), 0.75 * visible.length);
+  const typical = visible.length ? visible[Math.floor(same / 2)] : 1;
+  const noise = Math.max(typical, 2.5);
   const llr = new Float32Array(64);
   for (let sq = 0; sq < 64; sq++) {
     if (occluded[sq]) continue;

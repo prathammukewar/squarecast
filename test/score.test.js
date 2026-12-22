@@ -117,7 +117,7 @@ test('occupancy constants', () => {
 test('against an old picture, many changed squares are not taken for noise', () => {
   // 40 of 64 squares really changed since; the rest show the usual noise.
   const d = Float32Array.from({ length: 64 }, (_, i) => (i < 40 ? 60 + i : 1.5 + (i % 5) * 0.2));
-  const { llr, noise } = changeEvidence(d, new Uint8Array(64));
+  const { llr, noise } = changeEvidence(d, new Uint8Array(64), undefined, 14);
   assert.ok(noise < 5);
   for (let sq = 0; sq < 40; sq++) assert.ok(llr[sq] > 3);
   for (let sq = 40; sq < 64; sq++) assert.ok(llr[sq] < 0);
