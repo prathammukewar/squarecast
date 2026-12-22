@@ -135,18 +135,30 @@ export class Tracker {
   }
 
   // Evidence for what changed since picture `ref`, which showed `seen`.
-  #observe(snap, ref = this.ref, seen = this.seen, moves = 1) {
-    const cmp = compare(this.warp, snap, ref);
+  #observe(snap, ref = this.ref, seen = this.seen, moves = 1, leaners = null) {
+    const older = this.past.map((p) => p.ref).filter((r) => r !== ref);
+    const cmp = compare(this.warp, snap, ref, { leaners, older });
     const { llr, noise } = changeEvidence(cmp.d, cmp.occluded, this.params, moves);
     const trusted = new Uint8Array(64);
     for (let sq = 0; sq < 64; sq++) trusted[sq] = !cmp.occluded[sq] && llr[sq] < 0 ? 1 : 0;
     const occ = this.model.classify(snap, seen.occ, trusted);
-    const obs = { llr, noise, occluded: cmp.occluded, occ, d: cmp.d };
+    const obs = { llr, noise, occluded: cmp.occluded, reach: cmp.reach, occ, d: cmp.d };
     return this.#judgedFrom(obs, { ref, seen, snap, gains: cmp.gains });
   }
 
   // What the camera should see takes a few milliseconds to set up, and
   // most looks at the board find nothing changed, so only do it if asked.
+  // The top of a tall piece can reach past the board edge like an arm does.
+  // Once there are moves to choose from, only the pieces they move can have
+  // done that. Returns a new observation if that leaves an arm, or null.
+  #armOver(scored, obs, moves = 1) {
+    const leaners = new Set();
+    for (const { cand } of scored) cand.states.forEach((s, sq) => s !== SAME && leaners.add(sq));
+    const { snap, ref, seen } = obs.picture;
+    const again = this.#observe(snap, ref, seen, moves, leaners);
+    return again.occluded.some((x, sq) => x && !obs.occluded[sq]) ? again : null;
+  }
+
   #judgedFrom(obs, picture) {
     const { ref, seen, snap, gains } = picture;
     this.sight ??= new Sight(this.warp);
@@ -175,7 +187,7 @@ export class Tracker {
       keep = new Uint8Array(64);
       for (let sq = 0; sq < 64; sq++) keep[sq] = obs.occluded[sq] || (obs.unsure && obs.unsure[sq]) ? 1 : 0;
     }
-    this.ref = mergeSnapshot(this.warp, snap, this.ref, keep);
+    this.ref = mergeSnapshot(this.warp, snap, this.ref, keep, obs?.reach);
     this.seen = layoutKeeping(this.chess, keep, old);
     this.#remember();
     this.waitingSince = null;
@@ -321,7 +333,20 @@ export class Tracker {
       return;
     }
 
+    // Look again, now that we know which pieces may have moved.
+    const arm = (scored) => {
+      if (look.checked) return false;
+      look.checked = true;
+      const again = this.#armOver(scored, obs);
+      if (!again) return false;
+      look.obs = again;
+      look.found = null;
+      this.#decide(snap, t, lastMotion, events);
+      return true;
+    };
+
     const found = (look.found ??= this.#explain(obs, nothing));
+    if ((found.commit || found.ask) && arm(found.commit ? [found.commit] : found.ask)) return;
     if (found.commit) {
       const { moves } = found.commit.cand;
       if (waited < p.castlingHoldMs && moves.length === 1 && maybeCastling(this.chess, moves[0])) {
@@ -366,11 +391,13 @@ export class Tracker {
     const nudged = best && !best.missing.length && !best.hidden.length && best.stray.length > 0 &&
       looksLike(best.stray, best.cand.afterOcc);
     if (nudged && waited >= p.nudgeAskAfterMs) {
+      if (arm([best])) return;
       best.nudged = true;
       if (this.#ask('close', pickOptions([...singles, ...extras], best, p), snap, obs, t, events)) return;
     }
     if (waited >= p.askAfterMs) {
       const near = singles.filter((s) => s.missing.length <= 2 && s.stray.length <= 1 && s.score > 0);
+      if (near.length && arm(near)) return;
       if (near.length && this.#ask('partial', near, snap, obs, t, events)) return;
     }
     if (t - this.unexplainedSince >= p.mismatchAfterMs) this.#mismatch(nothing.stray, t, events);
@@ -438,7 +465,7 @@ export class Tracker {
       trusted[sq] = (s === SAME && obs.llr[sq] < 0) || s === CHANGED ? 1 : 0;
     }
     this.undone = null;
-    this.#accept(snap, { occluded: obs.occluded });
+    this.#accept(snap, { occluded: obs.occluded, reach: obs.reach });
     this.model.refresh(snap, this.seen.occ, trusted);
   }
 
@@ -450,10 +477,11 @@ export class Tracker {
     const worth = scored.filter((s) => s.score >= top - p.lineWindow || s.fits || s.possible);
     const kept = worth.slice(0, p.maxLines);
     const shown = kept.slice(0, p.maxOptions);
-    // Same question regardless of the order the options came out in.
-    const sig = reason + ':' + shown.map((o) => o.cand.kind + ' ' + o.cand.san.join(' ')).sort().join('|');
+    // Same question regardless of the order the options came out in, or
+    // of what made us ask.
+    const sig = shown.map((o) => o.cand.kind + ' ' + o.cand.san.join(' ')).sort().join('|');
     if (this.dismissed === sig) return false;
-    const picture = { ref: mergeSnapshot(this.warp, snap, this.ref, obs.occluded), keep: obs.occluded };
+    const picture = { ref: mergeSnapshot(this.warp, snap, this.ref, obs.occluded, obs.reach), keep: obs.occluded };
     this.question = {
       id: this.nextAskId++,
       reason,
@@ -562,8 +590,8 @@ export class Tracker {
     }
     if (this.#newGame(snap, base, t, events)) return;
 
-    const obs = this.#observe(snap, q.ref, q.lines[0].seen);
-    const still = scoreCandidate(noMove(new Chess(q.lines[0].fen), q.lines[0].seen), obs, p);
+    let obs = this.#observe(snap, q.ref, q.lines[0].seen);
+    let still = scoreCandidate(noMove(new Chess(q.lines[0].fen), q.lines[0].seen), obs, p);
 
     // An explanation from the old picture has to be long enough to cover
     // every change we watched since. Only a question about something half
@@ -571,7 +599,7 @@ export class Tracker {
     const watched = q.steps || q.reason !== 'partial' ? 1 + q.steps + (still.fits ? 0 : 1) : 1;
     if (watched <= 2) {
       const again = this.#explain(base, nothing).commit;
-      if (again && again.cand.moves.length >= watched && !(again.cand.moves.length === 1 && maybeCastling(this.chess, again.cand.moves[0]))) {
+      if (again && again.cand.moves.length >= watched && !(again.cand.moves.length === 1 && maybeCastling(this.chess, again.cand.moves[0])) && !this.#armOver([again], base, 1 + q.steps)) {
         this.#close(t, events);
         this.#commit(again, snap, base, t, lastMotion, events);
         return;
@@ -590,14 +618,25 @@ export class Tracker {
       const { next } = this.#continue(lines, old, t);
       if (next.some((l) => l.fits)) {
         Object.assign(q, { lines, ref, steps });
-        q.view = { snap, occluded: old.occluded };
+        q.view = { snap, occluded: old.occluded, reach: old.reach };
         this.#extend(next, false, t, events);
         return;
       }
     }
-    const { next, near, wait } = this.#continue(q.lines, obs, t);
+    let step = this.#continue(q.lines, obs, t);
+    const arm = step.good.length ? this.#armOver(step.good, obs) : null;
+    if (arm) {
+      obs = arm;
+      still = scoreCandidate(noMove(new Chess(q.lines[0].fen), q.lines[0].seen), obs, p);
+      if (still.fits) {
+        q.stuckSince = null;
+        return;
+      }
+      step = this.#continue(q.lines, obs, t);
+    }
+    const { next, near, wait } = step;
     if (wait) return;
-    q.view = { snap, occluded: obs.occluded };
+    q.view = { snap, occluded: obs.occluded, reach: obs.reach };
     if (!next.some((l) => l.fits)) {
       q.stuckSince ??= t;
       q.stray = still.stray;
@@ -614,16 +653,18 @@ export class Tracker {
     const p = this.params;
     const next = [];
     const near = [];
+    const all = [];
     for (const line of lines) {
       const c = new Chess(line.fen);
       const found = rank(singleMoves(c, line.seen), this.#judgedFrom(obs, { ...obs.picture, seen: line.seen }), p);
       for (const s of found) {
         const good = s.fits || s.possible;
+        if (good) all.push(s);
         if (!good && !(s.missing.length <= 2 && s.stray.length <= 1 && s.score > 0)) continue;
         const m = s.cand.moves[0];
         if (good && maybeCastling(c, m) && (this.waitingSince === null || t - this.waitingSince < p.castlingHoldMs)) {
           if (this.waitingSince === null) this.waitingSince = t;
-          return { next, near, wait: true };
+          return { next, near, good: all, wait: true };
         }
         c.move(plain(m));
         const fen = c.fen();
@@ -632,14 +673,14 @@ export class Tracker {
         c.undo();
       }
     }
-    return { next, near, wait: false };
+    return { next, near, good: all, wait: false };
   }
 
   // Take the lines one step further.
   #extend(next, doubt, t, events) {
     const p = this.params;
     const q = this.question;
-    const { snap, occluded } = q.view;
+    const { snap, occluded, reach } = q.view;
     next.sort((a, b) => b.score - a.score);
     const old = { lines: q.lines, ref: q.ref, steps: q.steps };
     const kept = next.filter((l) => l.score >= next[0].score - p.lineWindow).slice(0, p.maxLines);
@@ -647,7 +688,7 @@ export class Tracker {
     // move was impossible is not.
     if (kept.length < next.length && new Set(kept.map((l) => l.choice)).size < new Set(next.map((l) => l.choice)).size) q.firm = false;
     if (doubt) q.firm = false;
-    q.ref = mergeSnapshot(this.warp, snap, q.ref, occluded);
+    q.ref = mergeSnapshot(this.warp, snap, q.ref, occluded, reach);
     // Remember the board on both sides of a place that may need asking.
     const pictures = { before: old.ref, after: q.ref };
     q.lines = kept.map(({ from, ...l }) => {
@@ -832,13 +873,13 @@ function pickOptions(pool, best, p) {
 
 // A new reference picture, keeping the old pixels for squares that are
 // covered right now (so an arm resting on the board doesn't get baked in).
-export function mergeSnapshot(warp, snap, ref, occluded) {
+export function mergeSnapshot(warp, snap, ref, occluded, reach = null) {
   if (!ref || !occluded || !occluded.some((x) => x)) return snap;
   const out = { ...snap, stats: Object.fromEntries(Object.entries(snap.stats).map(([k, v]) => [k, v.slice()])) };
   for (const key of PIXEL_KEYS) out[key] = snap[key].slice();
   for (let k = 0; k < out.E.length; k++) {
     const sq = warp.squareOf[k];
-    if (sq >= 0 && occluded[sq]) for (const key of PIXEL_KEYS) out[key][k] = ref[key][k];
+    if (sq >= 0 ? occluded[sq] : reach && reach[k]) for (const key of PIXEL_KEYS) out[key][k] = ref[key][k];
   }
   for (let sq = 0; sq < 64; sq++) {
     if (!occluded[sq]) continue;

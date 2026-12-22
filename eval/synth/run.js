@@ -11,9 +11,9 @@ import { SCENARIOS } from './scenarios.js';
 import { evaluate, summarize } from '../evaluate.js';
 import { saveResults } from '../report.js';
 
-export async function runScenario(name, { fps = 10, verbose = false, video = null } = {}) {
+export async function runScenario(name, { fps = 10, verbose = false, video = null, plies = Infinity } = {}) {
   const sc = SCENARIOS[name];
-  const moves = typeof sc.moves === 'function' ? sc.moves() : sc.moves;
+  const moves = (typeof sc.moves === 'function' ? sc.moves() : sc.moves).slice(0, plies);
   const tl = buildTimeline(moves, sc.script || {});
   const scene = new Scene(sc.scene);
   const ff = video

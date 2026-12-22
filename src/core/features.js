@@ -152,17 +152,19 @@ function steadyNeighbors(sq, steady) {
 // current one, after removing smooth lighting changes. Also flags squares
 // covered by something that reaches in from outside the board (an arm or
 // a sleeve), which we treat as unseen rather than changed.
-export function compare(warp, cur, ref) {
+// leaners: the squares whose pieces may reach past the board edge (all
+// that changed, unless given). older: pictures from before `ref`.
+export function compare(warp, cur, ref, { leaners = null, older = [] } = {}) {
   const { N, S } = warp;
   const { gains } = gainField(warp, cur, ref);
   // Per-pixel gains, interpolated between square centers, so a soft
   // shadow edge running through a square is followed inside it too.
   const gp = gains.map((g) => warp.spread(g));
   const gy = warp.spread(gains[0].map((r, i) => 0.3 * r + 0.59 * gains[1][i] + 0.11 * gains[2][i]));
-  const change = (k) => {
+  const change = (k, from = ref) => {
     let x = 0;
-    for (let c = 0; c < 3; c++) x += Math.abs(cur[COLOR_KEYS[c]][k] / gp[c][k] - ref[COLOR_KEYS[c]][k]);
-    return 0.6 * x + 0.5 * Math.abs(cur.E[k] / gy[k] - ref.E[k]);
+    for (let c = 0; c < 3; c++) x += Math.abs(cur[COLOR_KEYS[c]][k] / gp[c][k] - from[COLOR_KEYS[c]][k]);
+    return 0.6 * x + 0.5 * Math.abs(cur.E[k] / gy[k] - from.E[k]);
   };
   const d = new Float32Array(64);
   for (let sq = 0; sq < 64; sq++) {
@@ -209,7 +211,28 @@ export function compare(warp, cur, ref) {
   // Where a square changed, that much is a piece, not an arm.
   const lean = (warp.lean ??= leaningOut(warp, cell, C));
   const piece = new Uint8Array(C * C);
-  for (let sq = 0; sq < 64; sq++) if (d[sq] > 8) for (const x of lean[sq]) piece[x] = 1;
+  for (let sq = 0; sq < 64; sq++) if (d[sq] > 8 && (!leaners || leaners.has(sq))) for (const x of lean[sq]) piece[x] = 1;
+
+  // A hand on its way in can be part of the last picture. Once it is gone
+  // the bare table looks like a change, but most older pictures agree
+  // with it, and then nothing is there now.
+  const bareTable = (cells) => {
+    const agrees = older.filter((from) => cells.filter((x) => {
+      const j0 = ((x / C) | 0) * cell;
+      const i0 = (x % C) * cell;
+      let acc = 0, n = 0;
+      for (let j = j0; j < j0 + cell; j++) {
+        for (let i = i0; i < i0 + cell; i++) {
+          const k = j * N + i;
+          if (warp.src[k] < 0) continue;
+          acc += change(k, from);
+          n++;
+        }
+      }
+      return acc / n > 28;
+    }).length <= 0.25 * cells.length);
+    return agrees.length * 2 > older.length;
+  };
 
   // Flood fill changed cells from the entry edge. A blob that comes in
   // from outside and covers a fair area of the margin is a body part, not
@@ -217,6 +240,7 @@ export function compare(warp, cur, ref) {
   const seen = new Uint8Array(C * C);
   const occluded = Uint8Array.from(warp.cutOff);
   const queue = [];
+  let reach = null; // where an arm on the board crosses the edge
   for (let c = 0; c < C * C; c++) {
     if (!changed[c] || seen[c] || !entry(c)) continue;
     const members = [];
@@ -242,9 +266,10 @@ export function compare(warp, cur, ref) {
     // An arm is wide where it crosses into the picture. The top of a tall
     // piece leaning past the board edge (angled camera) is narrow.
     const arm = members.filter((x) => !piece[x]);
-    const outsideArea = arm.filter((x) => outsideCell[x]).length * cell * cell;
+    const outsideCells = arm.filter((x) => outsideCell[x]);
+    const outsideArea = outsideCells.length * cell * cell;
     const edgeCells = arm.filter(entry).length;
-    if (outsideArea < 0.6 * S * S || edgeCells * cell < 0.75 * S) continue;
+    if (outsideArea < 0.6 * S * S || edgeCells * cell < 0.75 * S || bareTable(outsideCells)) continue;
     const perSquare = new Map();
     for (const x of members) {
       const k = (((x / C) | 0) * cell + (cell >> 1)) * N + (x % C) * cell + (cell >> 1);
@@ -252,10 +277,23 @@ export function compare(warp, cur, ref) {
       if (sq >= 0) perSquare.set(sq, (perSquare.get(sq) || 0) + 1);
     }
     const cellsPerSquare = (S / cell) ** 2;
-    for (const [sq, n] of perSquare) if (n >= 0.25 * cellsPerSquare) occluded[sq] = 1;
+    let covers = false;
+    for (const [sq, n] of perSquare) {
+      if (n < 0.25 * cellsPerSquare) continue;
+      occluded[sq] = 1;
+      covers = true;
+    }
+    if (!covers) continue;
+    reach ??= new Uint8Array(N * N);
+    for (const x of members) {
+      for (let j = 0; j < cell; j++) {
+        const k = (((x / C) | 0) * cell + j) * N + (x % C) * cell;
+        reach.fill(1, k, k + cell);
+      }
+    }
   }
 
-  return { d, gains, occluded };
+  return { d, gains, occluded, reach };
 }
 
 export function median(values) {

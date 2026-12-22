@@ -18,7 +18,7 @@ const after = (...sans) => {
 };
 
 // Plays a list of [what, seconds] steps at 10 fps. `what` is a FEN (the
-// board sits still in that position) or a hand ({ x, y } over the board).
+// board sits still in that position) or a hand ({ x, y, z, side }).
 function play(scene, steps, pipe) {
   const events = [];
   let t = pipe.clock || 0;
@@ -26,7 +26,7 @@ function play(scene, steps, pipe) {
   for (const [what, seconds] of steps) {
     const hands = [];
     if (typeof what === 'string') pieces = piecesFromFen(what);
-    else hands.push({ x: what.x, y: what.y, z: 0.9, side: 'w' });
+    else if (what) hands.push({ z: 0.9, side: 'w', ...what });
     for (let i = 0; i < seconds * 10; i++) {
       const frame = scene.render({ pieces, hands });
       events.push(...pipe.processFrame(frame, t));
@@ -102,6 +102,37 @@ test('a board that matches no legal continuation is never recorded', () => {
   const more = play(scene, [[bad, 12]], pipe);
   assert.equal(more.filter((e) => e.type === 'commit').length, 0);
   assert.ok(more.some((e) => e.type === 'mismatch'));
+});
+
+test('an arm resting on the edge of the board is not a move', () => {
+  // Seen from above the board nearly fills the picture, so only a sliver
+  // of the arm shows outside it.
+  const { scene, pipe } = setup({ tilt: 0, board: 'vinyl-green', seed: 7 });
+  const ev = play(scene, [[START, 1.5], [{ x: 0.5, y: 2.5, z: 0.25 }, 6], [START, 1.5], [hand, 0.5], [after('e4'), 1.5]], pipe);
+  assert.equal(ev.filter((e) => e.type === 'ask').length, 0);
+  assert.deepEqual(pipe.chess.history(), ['e4']);
+});
+
+test('a hand caught in the last picture does not hide the next move', async () => {
+  const m = await runScenario('ruy-wood-dim', { plies: 4 });
+  assert.equal(m.auto, 4);
+});
+
+test('a question that was waved off does not come back', () => {
+  // e4, with the knight on g8 nudged on the way.
+  const { scene, pipe } = setup();
+  const nudged = piecesFromFen(after('e4')).map((p) => (Math.abs(p.x - 6.5) < 0.1 && p.y > 7 ? { ...p, x: p.x + 0.3, y: p.y - 0.1 } : p));
+  play(scene, [[START, 1.2], [hand, 0.4]], pipe);
+  pipe.lastPieces = nudged;
+  let asks = 0;
+  for (let i = 0; i < 10; i++) {
+    for (const e of play(scene, [[null, 1]], pipe)) {
+      if (e.type !== 'ask') continue;
+      asks++;
+      pipe.tracker.answer(e.id, null, e.t);
+    }
+  }
+  assert.equal(asks, 1);
 });
 
 test('promotion defaults to a queen and the piece can be changed', () => {
