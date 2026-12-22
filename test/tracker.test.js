@@ -152,3 +152,13 @@ for (const seed of [312, 328]) {
     assert.equal(m.auto, 14);
   });
 }
+
+// From a low camera a queen hides the pawn behind it, so now and then a
+// move can't be seen in full. With nobody there to ask, the game used to
+// stop at that point.
+test('a move that is only half seen is asked about later, not lost', () => {
+  const { m } = playGame({ seed: 521, plies: 16, tilt: 58, hard: true, alone: true });
+  assert.equal(m.wrong, 0);
+  assert.equal(m.missed, 0);
+  assert.ok(m.tapped > 4 && m.prompts === 2);
+});

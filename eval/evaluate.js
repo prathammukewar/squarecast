@@ -136,7 +136,7 @@ export function createOperator({ tracker, truth, fen, alone = false, verbose = f
 
   // Someone picks the phone up at the end and answers what is still open.
   const answerOpen = (t) => {
-    for (let i = 0; i < 5 && tracker.question; i++) {
+    for (let i = 0; i < 80 && tracker.question; i++) {
       const q = tracker.question;
       const shown = q.starts.slice(0, 3);
       const right = shown.findIndex((l) => l.moves.length && l.moves.every((mv, k) => truthMoves[ply - l.back + k] && sameMove(mv.san, truthMoves[ply - l.back + k])));

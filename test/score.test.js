@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Chess } from '../src/vendor/chess.js';
 import { singleMoves, movePairs, takeback } from '../src/core/moves.js';
-import { rank } from '../src/core/score.js';
+import { rank, changeEvidence } from '../src/core/score.js';
 import { squareIndex, occupancyOf, EMPTY, WHITE, BLACK } from '../src/core/squares.js';
 
 // Evidence where `changed` squares changed strongly, `occluded` are
@@ -112,4 +112,13 @@ test('a takeback is recognized', () => {
 
 test('occupancy constants', () => {
   assert.deepEqual([EMPTY, WHITE, BLACK], [0, 1, 2]);
+});
+
+test('against an old picture, many changed squares are not taken for noise', () => {
+  // 40 of 64 squares really changed since; the rest show the usual noise.
+  const d = Float32Array.from({ length: 64 }, (_, i) => (i < 40 ? 60 + i : 1.5 + (i % 5) * 0.2));
+  const { llr, noise } = changeEvidence(d, new Uint8Array(64));
+  assert.ok(noise < 5);
+  for (let sq = 0; sq < 40; sq++) assert.ok(llr[sq] > 3);
+  for (let sq = 40; sq < 64; sq++) assert.ok(llr[sq] < 0);
 });

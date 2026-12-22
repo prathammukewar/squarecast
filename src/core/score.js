@@ -40,8 +40,11 @@ export function changeEvidence(d, occluded, params = DEFAULTS) {
   const visible = [];
   for (let sq = 0; sq < 64; sq++) if (!occluded[sq]) visible.push(d[sq]);
   visible.sort((a, b) => a - b);
-  const typical = visible.length ? visible[Math.floor(visible.length / 2)] : 1;
-  const noise = Math.max(typical, 2.5);
+  // Normally most squares are unchanged and the middle one shows the noise.
+  // Against an old picture half the board may have changed, and then the
+  // middle one is a change: the quietest quarter keeps that in check.
+  const at = (share) => (visible.length ? visible[Math.floor(visible.length * share)] : 1);
+  const noise = Math.max(Math.min(at(0.5), 1.6 * at(0.25)), 2.5);
   const llr = new Float32Array(64);
   for (let sq = 0; sq < 64; sq++) {
     if (occluded[sq]) continue;

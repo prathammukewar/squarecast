@@ -462,6 +462,8 @@ export class Tracker {
       // is. If evidence was missing, the truth may not be among them.
       firm: reason !== 'partial' && worth.length <= p.maxLines && kept.every((s) => s.fits || s.nudged || s.possible),
       stuckSince: null,
+      near: [], // moves that nearly explain what we are stuck on
+      before: null, // lines and picture before the last doubtful step
     };
     this.question.starts = this.question.lines;
     events.push({
@@ -473,6 +475,44 @@ export class Tracker {
     });
     this.#setState('asking', t, events);
     return true;
+  }
+
+  // Part of the way into a line there was a doubt: a move that could not
+  // be seen in full, or two that fit. The moves before it are recorded;
+  // this asks about it, and keeps what was seen after it.
+  #askNext(q, lines, at, t, events) {
+    const forks = lines.map((l) => l.forks.find((f) => f.at === at));
+    const moves = [...new Map(lines.map((l) => [uci(l.moves[at]), l.moves[at]])).values()].slice(0, this.params.maxOptions);
+    const choiceOf = (l) => moves.findIndex((m) => uci(m) === uci(l.moves[at]));
+    const kept = lines.filter((l) => choiceOf(l) >= 0);
+    const doubt = forks.some((f) => f.doubt);
+    this.question = {
+      id: this.nextAskId++,
+      reason: doubt ? 'partial' : 'close',
+      sig: `next:${moves.map(uci).sort().join('|')}`,
+      lines: kept.map((l) => ({
+        ...l,
+        choice: choiceOf(l),
+        back: 0,
+        moves: l.moves.slice(at),
+        forks: l.forks.filter((f) => f.at > at).map((f) => ({ ...f, at: f.at - at })),
+      })),
+      starts: moves.map((m, choice) => {
+        const { then } = forks[lines.findIndex((l) => uci(l.moves[at]) === uci(m))];
+        return { choice, back: 0, moves: [m], fen: then.fen, seen: then.seen, score: 0, forks: [] };
+      }),
+      first: forks[0].pictures.after,
+      ref: q.ref,
+      steps: lines[0].moves.length - at - 1,
+      firm: false,
+      stuckSince: null,
+      near: [],
+      before: null,
+    };
+    const { id, reason, steps } = this.question;
+    events.push({ type: 'ask', t, id, reason, options: moves.map((m) => ({ kind: 'move', san: [m.san], uci: [uci(m)] })) });
+    if (steps) events.push({ type: 'followed', t, id, steps });
+    this.#setState('asking', t, events);
   }
 
   // One possible continuation of the record: take back `back` plies, then
@@ -488,7 +528,7 @@ export class Tracker {
     }
     const played = kind === 'takeback' ? [] : moves;
     for (const m of played) c.move(plain(m));
-    return { choice, back, moves: played, fen: c.fen(), seen: layoutKeeping(c, covered, this.seen), score: scored.score };
+    return { choice, back, moves: played, fen: c.fen(), seen: layoutKeeping(c, covered, this.seen), score: scored.score, forks: [] };
   }
 
   // A question is open and the board went still again.
@@ -496,7 +536,9 @@ export class Tracker {
     const p = this.params;
     const q = this.question;
     if (q.stuckSince !== null && this.#sameView(snap, q.looked)) {
-      if (t - q.stuckSince >= p.mismatchAfterMs) this.#mismatch(q.stray, t, events);
+      const stuck = t - q.stuckSince;
+      if (stuck >= p.askAfterMs && q.near.length) this.#extend(q.near, true, t, events);
+      else if (stuck >= p.mismatchAfterMs) this.#mismatch(q.stray, t, events);
       return;
     }
     q.looked = { snap, ref: this.ref, seen: this.seen, fen: this.chess.fen() };
@@ -505,7 +547,10 @@ export class Tracker {
     // have left, or a second move made the first one plain.
     const base = this.#observe(snap);
     const nothing = scoreCandidate(this.#candidates('none'), base, p);
-    if (nothing.fits && !this.#faintMove(base)) {
+    // Once moves were seen, "nothing happened" means they were all taken
+    // back, and then every square has to look the part.
+    const undone = !q.steps || !this.#disagreements(snap, occupancyOf(this.chess)).length;
+    if (nothing.fits && undone && !this.#faintMove(base)) {
       this.#close(t, events);
       this.#accept(snap, base);
       this.#setState('watching', t, events);
@@ -529,39 +574,86 @@ export class Tracker {
       }
     }
 
-    // Then follow every line one move further.
+    // Then follow every line one move further. After a doubtful step, first
+    // see whether one plain move explains it all without the doubt.
     if (still.fits) {
       q.stuckSince = null;
       return;
     }
-    const next = [];
-    for (const line of q.lines) {
-      const c = new Chess(line.fen);
-      const found = rank(singleMoves(c, line.seen), this.#judgedFrom(obs, { ...obs.picture, seen: line.seen }), p);
-      for (const s of found) {
-        if (!s.fits && !s.possible) continue;
-        const m = s.cand.moves[0];
-        if (maybeCastling(c, m) && (this.waitingSince === null || t - this.waitingSince < p.castlingHoldMs)) {
-          if (this.waitingSince === null) this.waitingSince = t;
-          return;
-        }
-        c.move(plain(m));
-        next.push({ ...line, moves: [...line.moves, m], fen: c.fen(), seen: layoutKeeping(c, obs.occluded, line.seen), score: line.score + s.score, fits: s.fits });
-        c.undo();
+    if (q.before) {
+      const { lines, ref, steps } = q.before;
+      const old = this.#observe(snap, ref, lines[0].seen);
+      const { next } = this.#continue(lines, old, t);
+      if (next.some((l) => l.fits)) {
+        Object.assign(q, { lines, ref, steps });
+        q.view = { snap, occluded: old.occluded };
+        this.#extend(next, false, t, events);
+        return;
       }
     }
+    const { next, near, wait } = this.#continue(q.lines, obs, t);
+    if (wait) return;
+    q.view = { snap, occluded: obs.occluded };
     if (!next.some((l) => l.fits)) {
       q.stuckSince ??= t;
       q.stray = still.stray;
-      if (t - q.stuckSince >= p.mismatchAfterMs) this.#mismatch(still.stray, t, events);
+      q.near = near;
+      if (t - q.stuckSince >= p.mismatchAfterMs && !near.length) this.#mismatch(still.stray, t, events);
       return;
     }
+    this.#extend(next, false, t, events);
+  }
+
+  // Every way to play one more move on these lines. next: moves that agree
+  // with the picture; near: moves with something about them we can't see.
+  #continue(lines, obs, t) {
+    const p = this.params;
+    const next = [];
+    const near = [];
+    for (const line of lines) {
+      const c = new Chess(line.fen);
+      const found = rank(singleMoves(c, line.seen), this.#judgedFrom(obs, { ...obs.picture, seen: line.seen }), p);
+      for (const s of found) {
+        const good = s.fits || s.possible;
+        if (!good && !(s.missing.length <= 2 && s.stray.length <= 1 && s.score > 0)) continue;
+        const m = s.cand.moves[0];
+        if (good && maybeCastling(c, m) && (this.waitingSince === null || t - this.waitingSince < p.castlingHoldMs)) {
+          if (this.waitingSince === null) this.waitingSince = t;
+          return { next, near, wait: true };
+        }
+        c.move(plain(m));
+        const fen = c.fen();
+        const seen = layoutKeeping(c, obs.occluded, line.seen);
+        (good ? next : near).push({ ...line, from: line, moves: [...line.moves, m], fen, seen, score: line.score + s.score, fits: s.fits });
+        c.undo();
+      }
+    }
+    return { next, near, wait: false };
+  }
+
+  // Take the lines one step further.
+  #extend(next, doubt, t, events) {
+    const p = this.params;
+    const q = this.question;
+    const { snap, occluded } = q.view;
     next.sort((a, b) => b.score - a.score);
-    q.lines = next.filter((l) => l.score >= next[0].score - p.lineWindow).slice(0, p.maxLines);
+    const old = { lines: q.lines, ref: q.ref, steps: q.steps };
+    const kept = next.filter((l) => l.score >= next[0].score - p.lineWindow).slice(0, p.maxLines);
     // Dropping a line for its score is a guess; dropping it because the
     // move was impossible is not.
-    if (q.lines.length < next.length && new Set(q.lines.map((l) => l.choice)).size < new Set(next.map((l) => l.choice)).size) q.firm = false;
-    q.ref = mergeSnapshot(this.warp, snap, q.ref, obs.occluded);
+    if (kept.length < next.length && new Set(kept.map((l) => l.choice)).size < new Set(next.map((l) => l.choice)).size) q.firm = false;
+    if (doubt) q.firm = false;
+    q.ref = mergeSnapshot(this.warp, snap, q.ref, occluded);
+    // Remember the board on both sides of a place that may need asking.
+    const pictures = { before: old.ref, after: q.ref };
+    q.lines = kept.map(({ from, ...l }) => {
+      const split = kept.filter((k) => k.from === from).length > 1;
+      if (!doubt && !split) return l;
+      const fork = { at: from.moves.length, doubt, seen: from.seen, pictures, then: { fen: l.fen, seen: l.seen } };
+      return { ...l, forks: [...l.forks, fork] };
+    });
+    q.before = doubt ? old : null;
+    q.near = [];
     q.steps += 1;
     q.stuckSince = null;
     events.push({ type: 'followed', t, id: q.id, steps: q.steps });
@@ -610,19 +702,25 @@ export class Tracker {
     }
     const lines = q.lines.filter((l) => l.choice === index);
     const line = lines.length ? lines[0] : q.starts[index];
-    // Two lines can share the answer and still differ later on. Record
-    // what they agree on; the rest has to be seen again.
-    let agreed = line.moves.length;
+    // Lines can share the answer and still differ later on, or hold a move
+    // that was not seen in full. Record up to there and ask about the rest.
+    let sure = line.moves.length;
     for (const l of lines) {
       let k = 0;
-      while (k < agreed && l.moves[k] && uci(l.moves[k]) === uci(line.moves[k])) k++;
-      agreed = k;
+      while (k < sure && l.moves[k] && uci(l.moves[k]) === uci(line.moves[k])) k++;
+      sure = Math.min(k, ...l.forks.filter((f) => f.doubt).map((f) => f.at));
     }
-    if (agreed === line.moves.length) {
+    if (sure === line.moves.length) {
       this.#settle(line, lines.length ? q.ref : q.first, 'tap', t, events, line.seen);
-    } else {
-      this.#settle(q.starts[index], q.first, 'tap', t, events, q.starts[index].seen);
+      return events;
     }
+    const fork = line.forks.find((f) => f.at === sure);
+    if (!fork || lines.some((l) => !l.forks.some((f) => f.at === sure))) {
+      this.#settle(q.starts[index], q.first, 'tap', t, events, q.starts[index].seen);
+      return events;
+    }
+    this.#settle({ ...line, moves: line.moves.slice(0, sure) }, fork.pictures.before, 'tap', t, events, fork.seen);
+    if (!this.over) this.#askNext(q, lines, sure, t, events);
     return events;
   }
 
