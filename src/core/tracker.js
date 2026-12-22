@@ -35,6 +35,10 @@ export const TRACKER_DEFAULTS = {
   absorbAfterMs: 1000, // changes that keep every square's occupancy are accepted as adjustments
   nudgeAskAfterMs: 1000, // a move that fits apart from nudged pieces becomes a question
   castlingHoldMs: 3000, // a rook beside its king may be castling half done
+  // Corners found again after a knock are right to a fraction of a pixel,
+  // which still shows at the edges of the pieces. Unmoved squares then
+  // change by up to about 20, moved ones by 40 and more.
+  otherAimNoise: 5,
   wildNoise: 8, // usual is under 3; a knocked camera gives 4 to 5
   askAfterMs: 6000, // a board that stays part way through something becomes a question
   mismatchAfterMs: 12000, // total time the board has disagreed with the record
@@ -58,6 +62,7 @@ export class Tracker {
     this.ref = null; // the last picture we understood
     this.seen = null; // what stands on the board in that picture
     this.past = []; // { ply, ref, seen } after recent moves
+    this.otherAim = new WeakSet(); // pictures from before the corners last moved
     this.exposure = 1;
     this.lastSnap = null;
     this.looked = null; // the last look, while waiting for the board to make sense
@@ -90,6 +95,7 @@ export class Tracker {
   // The camera was knocked and the corners were found again. Pictures are
   // kept as seen from straight above, so the old ones still hold.
   moveTo(warp) {
+    for (const ref of [this.ref, this.question?.ref, ...this.past.map((p) => p.ref)]) if (ref) this.otherAim.add(ref);
     this.warp = warp;
     this.sight = null;
     this.looked = null;
@@ -138,7 +144,7 @@ export class Tracker {
   #observe(snap, ref = this.ref, seen = this.seen, moves = 1, leaners = null) {
     const older = this.past.map((p) => p.ref).filter((r) => r !== ref);
     const cmp = compare(this.warp, snap, ref, { leaners, older });
-    const { llr, noise } = changeEvidence(cmp.d, cmp.occluded, this.params, moves);
+    const { llr, noise } = changeEvidence(cmp.d, cmp.occluded, this.params, moves, this.otherAim.has(ref) ? this.params.otherAimNoise : undefined);
     const trusted = new Uint8Array(64);
     for (let sq = 0; sq < 64; sq++) trusted[sq] = !cmp.occluded[sq] && llr[sq] < 0 ? 1 : 0;
     const occ = this.model.classify(snap, seen.occ, trusted);
@@ -308,6 +314,10 @@ export class Tracker {
     const look = this.looked;
     const { obs } = look;
     snap = look.snap;
+    if (this.#mostlyCovered(obs)) {
+      this.#covered(snap, obs, t, events);
+      return;
+    }
     const nothing = scoreCandidate(this.#candidates('none'), obs, p);
     // When the whole picture is different, small changes drown in it. Then
     // "nothing moved" takes more: every square has to look the part.
@@ -403,10 +413,45 @@ export class Tracker {
     if (t - this.unexplainedSince >= p.mismatchAfterMs) this.#mismatch(nothing.stray, t, events);
   }
 
-  #mismatch(squares, t, events) {
+  #mismatch(squares, t, events, covered = false) {
     if (this.mismatchShown) return;
     this.mismatchShown = true;
-    events.push({ type: 'mismatch', t, squares });
+    events.push({ type: 'mismatch', t, squares, covered });
+  }
+
+  #mostlyCovered({ occluded }) {
+    let open = 0;
+    let hidden = 0;
+    for (let sq = 0; sq < 64; sq++) {
+      if (this.warp.cutOff[sq]) continue;
+      if (occluded[sq]) hidden++;
+      else open++;
+    }
+    return hidden > open;
+  }
+
+  // Something seems to lie over most of the board. Nothing can be read
+  // then, not even that nothing moved. Someone may be leaning over it, or
+  // the camera was moved and the corners weren't found again. If every
+  // square shows what the record says after all, start afresh from this
+  // picture; if it goes on, say so.
+  #covered(snap, obs, t, events) {
+    if (this.over) return; // hands clearing the board
+    const occ = occupancyOf(this.chess);
+    const ll = this.model.classify(snap, occ);
+    if (this.byHand ? !this.#disagreements(snap, occ).length : occ.every((c, sq) => bestClass(ll, sq) === c)) {
+      this.#accept(snap, null);
+      this.#setState('watching', t, events);
+      return;
+    }
+    if (this.waitingSince === null) this.waitingSince = t;
+    if (this.unexplainedSince === null) this.unexplainedSince = t;
+    this.#setState('waiting', t, events);
+    if (t - this.unexplainedSince >= this.params.mismatchAfterMs) {
+      const squares = [];
+      for (let sq = 0; sq < 64; sq++) if (obs.occluded[sq] && !this.warp.cutOff[sq]) squares.push(sq);
+      this.#mismatch(squares, t, events, true);
+    }
   }
 
   // Squares that clearly don't show what `occ` says.

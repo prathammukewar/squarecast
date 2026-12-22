@@ -85,7 +85,17 @@ export class Pipeline {
     this.bumps = this.bumps.filter((b) => t - b < BUMPS.within);
     if (this.bumps.length >= BUMPS.most) return null;
     this.bumps.push(t);
-    return this.#moveTo(warp.corners.map((c, i) => c.map((v, k) => v + slip[i][k])), t, { snapped: false });
+    const corners = warp.corners.map((c, i) => c.map((v, k) => v + slip[i][k]));
+    return this.#moveTo(this.#closer(corners, frame), t, { snapped: false });
+  }
+
+  // Seen through the old corners, the edges of the board may be cut off or
+  // smeared. Look again through the new ones and take up what is left.
+  #closer(corners, frame) {
+    const warp = new BoardWarp({ corners, ...this.size });
+    const fit = findShift(warp, this.tracker.ref, snapshot(warp, warp.apply(frame)));
+    if (!fit || fit.match < 0.85 || fit.far > 0.2) return corners;
+    return corners.map((c, i) => c.map((v, k) => v + fit.corners[i][k] - warp.corners[i][k] + this.slip[i][k]));
   }
 
   #moveTo(corners, t, how) {

@@ -81,7 +81,10 @@ class Matcher {
     return n ? ok / n : 0;
   }
 
-  refine(start, passes = 14) {
+  // open: how big a difference to follow at first. When the camera moved
+  // a little, most of the picture still agrees and only the edges of the
+  // squares show it; they must not be thrown out as things that don't fit.
+  refine(start, passes = 14, open = 0) {
     let p = Float64Array.from(start);
     let a = 1;
     let b = 0;
@@ -95,7 +98,7 @@ class Matcher {
       if (rows.length < 200) return null;
       // Brightness first: seen = a * want + b, from the points that agree.
       const off = rows.map((r) => Math.abs(a * r[4] + b - r[5]));
-      const limit = Math.max(0.06, 2.5 * median(off));
+      const limit = Math.max(0.06, 2.5 * median(off), open * 0.7 ** pass);
       let n = 0, sw = 0, ss = 0, sww = 0, sws = 0;
       rows.forEach((r, i) => {
         if (off[i] > limit) return;
@@ -138,7 +141,7 @@ class Matcher {
         size = Math.max(size, Math.abs(step[i]));
       }
       if (Math.max(...p.map(Math.abs)) > 0.8) return null;
-      if (size < 1e-4) break;
+      if (size < 1e-4 && open * 0.7 ** pass < 0.06) break;
     }
     return { p, a, b, match: this.score(p, a, b) };
   }
@@ -184,9 +187,21 @@ const NONE = new Float64Array(8);
 // without the move.
 export function findShift(warp, ref, cur) {
   const want = contrast(warp, ref);
-  const m = new Matcher(warp, want, (k) => warp.src[k] >= 0, contrast(warp, cur));
+  const now = contrast(warp, cur);
+  const known = (k) => warp.src[k] >= 0;
+  const m = new Matcher(warp, want, known, now);
   let best = m.refine(NONE);
-  if (!best || best.match < 0.75) {
+  const better = (r) => {
+    if (r && (!best || r.match > best.match)) best = r;
+  };
+  if (!best || best.match < 0.95) {
+    // A blurred picture shows which way to go from farther off.
+    better(m.refine(NONE, 24, 0.6));
+    const soft = new Matcher(warp, boxBlur(want, warp.N, 5), known, boxBlur(now, warp.N, 5));
+    const rough = soft.refine(NONE, 20, 0.4);
+    if (rough) better(m.refine(rough.p, 20, 0.3));
+  }
+  if (!best || best.match < 0.9) {
     // Too far for small steps. Try the neighborhood coarsely first.
     const tries = [];
     for (const turn of [-0.14, -0.07, 0, 0.07, 0.14]) {
@@ -198,10 +213,7 @@ export function findShift(warp, ref, cur) {
       }
     }
     tries.sort((x, y) => y[0] - x[0]);
-    for (const [, p] of tries.slice(0, 4)) {
-      const r = m.refine(p, 20);
-      if (r && (!best || r.match > best.match)) best = r;
-    }
+    for (const [, p] of tries.slice(0, 4)) better(m.refine(p, 20));
   }
   if (!best) return null;
   return { ...moved(warp, best.p), match: best.match, before: m.score(NONE) };

@@ -34,6 +34,21 @@ test('a knocked camera is found again, even though a piece moved meanwhile', () 
   assert.ok(worst(fit.corners, b.corners(), square(b)) < 0.05);
 });
 
+test('small knocks are found in every direction', () => {
+  // Most of the picture still agrees after these; only the edges of the
+  // squares show them.
+  const scene = new Scene({ tilt: 0, board: 'vinyl-green', seed: 11 });
+  const warp = warpOf(scene);
+  const pieces = piecesFromFen(at(['e4', 'e5']));
+  const shot = (shift) => snapshot(warp, warp.apply(scene.render({ pieces, hands: [], shift })));
+  const before = shot([0, 0]);
+  for (const [dx, dy] of [[5, 0], [0, 5], [0, -5], [7, 5], [-7, 5], [7, -5], [12, 9]]) {
+    const fit = findShift(warp, before, shot([dx, dy]));
+    assert.ok(fit.match >= 0.85, `${dx},${dy} matches ${fit.match.toFixed(2)}`);
+    assert.ok(worst(fit.corners, scene.corners().map(([x, y]) => [x + dx, y + dy]), square(scene)) < 0.05, `${dx},${dy}`);
+  }
+});
+
 test('a camera that did not move is left alone', () => {
   const a = new Scene(base);
   const warp = warpOf(a);

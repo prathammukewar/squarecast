@@ -135,6 +135,40 @@ test('a question that was waved off does not come back', () => {
   assert.equal(asks, 1);
 });
 
+test('a move made while the phone was knocked is still recorded', () => {
+  // Found again to under a pixel, which is enough to change the look of
+  // the busy squares around the knight.
+  const { scene, pipe } = setup({ tilt: 20, board: 'wood', seed: 22 });
+  play(scene, [
+    [START, 1.5], [hand, 0.5], [after('e4'), 1.5], [hand, 0.5], [after('e4', 'e5'), 1.5], [hand, 0.5], [after('e4', 'e5', 'Nf3'), 1.5],
+  ], pipe);
+  const events = [];
+  let t = pipe.clock;
+  for (const [fen, hands, seconds] of [[after('e4', 'e5', 'Nf3'), [{ z: 0.9, side: 'b', ...hand }], 0.5], [after('e4', 'e5', 'Nf3', 'Nc6'), [], 3]]) {
+    for (let i = 0; i < seconds * 10; i++, t += 100) {
+      events.push(...pipe.processFrame(scene.render({ pieces: piecesFromFen(fen), hands, shift: [30, 18] }), t));
+    }
+  }
+  assert.equal(pipe.chess.history().at(-1), 'Nc6');
+  assert.equal(events.filter((e) => e.type === 'ask' || e.type === 'mismatch').length, 0);
+});
+
+test('a phone moved too far to follow is reported, not ignored', () => {
+  const { scene, pipe } = setup();
+  play(scene, [[START, 1.5], [hand, 0.5], [after('e4'), 1.5]], pipe);
+  const events = [];
+  let t = pipe.clock;
+  const show = (fen, hands, seconds) => {
+    for (let i = 0; i < seconds * 10; i++, t += 100) {
+      events.push(...pipe.processFrame(scene.render({ pieces: piecesFromFen(fen), hands, shift: [105, 70] }), t));
+    }
+  };
+  show(after('e4'), [{ z: 0.9, side: 'w', ...hand }], 0.5);
+  show(after('e4', 'e5'), [], 16);
+  assert.ok(events.some((e) => e.type === 'mismatch' || e.type === 'ask'));
+  assert.deepEqual(pipe.chess.history(), ['e4']);
+});
+
 test('promotion defaults to a queen and the piece can be changed', () => {
   const fen = '4k3/P7/8/8/8/8/8/4K3 w - - 0 1';
   const scene = new Scene({ seed: 12 });

@@ -12,6 +12,7 @@ import { SAME, CHANGED, UNKNOWN } from './moves.js';
 export const DEFAULTS = {
   changeMidpoint: 3.2, // normalized change where "changed" and "same" are equally likely
   changeSlope: 1.6,
+  leastNoise: 2.5,
   changeMin: -5,
   changeMax: 7,
   occupancyWeight: 0.6,
@@ -37,7 +38,8 @@ export const DEFAULTS = {
 // frames), then mapped to a log-likelihood ratio and clipped so that one
 // square can't outvote the rest.
 // moves: how many were played between the two pictures, as far as known.
-export function changeEvidence(d, occluded, params = DEFAULTS, moves = 1) {
+// least: the noise to count on at the very least.
+export function changeEvidence(d, occluded, params = DEFAULTS, moves = 1, least = params.leastNoise) {
   const visible = [];
   for (let sq = 0; sq < 64; sq++) if (!occluded[sq]) visible.push(d[sq]);
   visible.sort((a, b) => a - b);
@@ -46,7 +48,7 @@ export function changeEvidence(d, occluded, params = DEFAULTS, moves = 1) {
   // more have changed with every move, and those must not be taken for it.
   const same = visible.length - Math.min(3 * (moves - 1), 0.75 * visible.length);
   const typical = visible.length ? visible[Math.floor(same / 2)] : 1;
-  const noise = Math.max(typical, 2.5);
+  const noise = Math.max(typical, least);
   const llr = new Float32Array(64);
   for (let sq = 0; sq < 64; sq++) {
     if (occluded[sq]) continue;

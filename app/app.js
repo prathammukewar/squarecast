@@ -592,7 +592,7 @@ function handleEvent(ev) {
       onMoved(ev);
       break;
     case 'mismatch':
-      onMismatch(ev.squares);
+      onMismatch(ev.squares, ev.covered);
       break;
     case 'gameover':
       S.autoResult = ev;
@@ -603,13 +603,13 @@ function handleEvent(ev) {
   }
 }
 
-function onMismatch(squares) {
+function onMismatch(squares, covered = false) {
   if (S.liveGrid && squares?.length) {
     const tint = new Array(64).fill(null);
     for (const sq of squares) tint[sq] = '#e5484d';
     drawGrid(S.liveGrid, S.corners, { tint });
   }
-  showAlert('The board doesn\'t match the record.', [['Fix the record', openFix], ['Mark the corners again', markAgain], ['Dismiss', hideAlert]], 'mismatch');
+  showAlert(covered ? 'Most of the board is covered, or the phone has moved.' : 'The board doesn\'t match the record.', [['Fix the record', openFix], ['Mark the corners again', markAgain], ['Dismiss', hideAlert]], 'mismatch');
 }
 
 // The recognizer moved the corners: it straightened the ones tapped at
