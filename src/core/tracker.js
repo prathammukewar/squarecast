@@ -514,7 +514,7 @@ export class Tracker {
       before: null,
     };
     const { id, reason, steps } = this.question;
-    events.push({ type: 'ask', t, id, reason, options: moves.map((m) => ({ kind: 'move', san: [m.san], uci: [uci(m)] })) });
+    events.push({ type: 'ask', t, id, reason, later: true, options: moves.map((m) => ({ kind: 'move', san: [m.san], uci: [uci(m)] })) });
     if (steps) events.push({ type: 'followed', t, id, steps });
     this.#setState('asking', t, events);
   }

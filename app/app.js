@@ -731,7 +731,11 @@ function showAsk() {
   const options = ev.options;
   const arrows = options.flatMap((o) => o.uci.map((u) => ({ from: u.slice(0, 2), to: u.slice(2, 4) })).slice(0, 1));
   showArrows(arrows);
-  let title = 'Which move was played?';
+  // A question about something further back has to say where that was.
+  const sans = S.state?.sans || [];
+  const n = sans.length;
+  const after = ev.later && n ? `${Math.ceil(n / 2)}${n % 2 ? '.' : '...'} ${sans[n - 1]}` : '';
+  let title = after ? `What was played after ${after}?` : 'Which move was played?';
   let text = 'Tap it. The colors match the arrows in the picture.';
   let cancel = 'None of these';
   if (ev.reason === 'takeback') {
