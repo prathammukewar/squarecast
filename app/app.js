@@ -81,7 +81,7 @@ function step(id) {
   for (const s of document.querySelectorAll('.step')) s.hidden = s.id !== id;
 }
 
-function toast(text, ms = 2200) {
+function toast(text, ms = 2700) {
   const t = $('toast');
   t.textContent = text;
   t.hidden = false;
@@ -91,7 +91,44 @@ function toast(text, ms = 2200) {
 
 // Camera and setup ---------------------------------------------------------
 
-async function startSetup(useDemo) {
+let starting = false;
+
+// The camera takes a moment, and asks for permission the first time. The
+// button that was pressed says so, and a second press doesn't start twice.
+async function startSetup(useDemo, pressed = null) {
+  if (starting) return;
+  starting = true;
+  const label = pressed?.textContent;
+  if (pressed) {
+    pressed.style.minWidth = `${pressed.offsetWidth}px`;
+    pressed.textContent = 'Starting…';
+    pressed.setAttribute('aria-busy', 'true');
+  }
+  try {
+    await setUp(useDemo);
+  } finally {
+    starting = false;
+    if (pressed) {
+      pressed.textContent = label;
+      pressed.style.minWidth = '';
+      pressed.removeAttribute('aria-busy');
+    }
+  }
+}
+
+const NO_CAMERA = {
+  NotAllowedError: 'Squarecast needs the camera. Allow it in your browser settings, then try again.',
+  NotFoundError: 'No camera was found on this device. The demo board works without one.',
+  NotReadableError: 'Another app is using the camera. Close it, then try again.',
+};
+
+function noCamera(err) {
+  const e = $('home-error');
+  e.textContent = NO_CAMERA[err?.name] || 'The camera did not start. Close other apps that use it, then try again.';
+  e.hidden = false;
+}
+
+async function setUp(useDemo) {
   $('home-error').hidden = true;
   try {
     if (useDemo) {
@@ -103,17 +140,20 @@ async function startSetup(useDemo) {
       S.stream = await openCamera();
     }
   } catch (err) {
-    const e = $('home-error');
-    e.textContent = err && err.name === 'NotAllowedError'
-      ? 'Squarecast needs the camera. Allow it in your browser settings, then try again.'
-      : `The camera did not start (${err && err.message ? err.message : err}).`;
-    e.hidden = false;
+    noCamera(err);
     return;
   }
   const video = $('video');
   video.srcObject = S.stream;
-  await video.play().catch(() => {});
-  await new Promise((r) => (video.readyState >= 2 ? r() : video.addEventListener('loadeddata', r, { once: true })));
+  const running = video.play().catch(() => {}).then(() => new Promise((r) => (video.readyState >= 2 ? r(true) : video.addEventListener('loadeddata', () => r(true), { once: true }))));
+  const picture = await Promise.race([running, new Promise((r) => setTimeout(r, 10000, false))]);
+  if (!picture) {
+    S.demo?.stop();
+    S.stream.getTracks().forEach((t) => t.stop());
+    S.stream = S.demo = null;
+    noCamera();
+    return;
+  }
   S.source = new FrameSource(video);
   S.source.onResize = onTurned;
   fitOverlay();
@@ -353,7 +393,8 @@ function recoverWorker(why) {
   S.restarts = (S.restarts || []).filter((t) => now - t < 60000);
   if (S.restarts.length >= 3) {
     S.pump?.stop();
-    showAlert(`Recognition keeps stopping (${why || 'no answer'}). The moves so far are saved.`, [['Try again', () => {
+    console.warn('Recognition stopped:', why);
+    showAlert('Recognition keeps stopping. The moves so far are saved.', [['Try again', () => {
       S.restarts = [];
       hideAlert();
       startWorker(S.state?.sans || []);
@@ -1105,9 +1146,9 @@ async function offerResume() {
     const h = g.headers || {};
     const n = Math.ceil(g.sans.length / 2);
     $('resume-text').textContent = `${h.White || 'White'} vs ${h.Black || 'Black'} was still being recorded, at move ${n}.`;
-    $('resume-go').onclick = () => {
+    $('resume-go').onclick = (e) => {
       S.resume = g;
-      startSetup(false);
+      startSetup(false, e.currentTarget);
     };
     $('resume-no').onclick = async () => {
       const done = { ...g, live: false };
@@ -1460,8 +1501,8 @@ async function loadSettings() {
 // Wiring -------------------------------------------------------------------
 
 function wire() {
-  $('start-camera').onclick = () => startSetup(false);
-  $('start-demo').onclick = () => startSetup(true);
+  $('start-camera').onclick = (e) => startSetup(false, e.currentTarget);
+  $('start-demo').onclick = (e) => startSetup(true, e.currentTarget);
   $('open-library').onclick = openLibrary;
   $('open-settings').onclick = openSettings;
   $('cancel-setup').onclick = leaveStage;
@@ -1501,7 +1542,10 @@ function wire() {
   $('new-game').onclick = newGameSameSetup;
   $('done').onclick = leaveStage;
   $('library-back').onclick = () => show('home');
-  $('search').oninput = renderLibrary;
+  $('search').oninput = () => {
+    clearTimeout(S.searchTimer);
+    S.searchTimer = setTimeout(renderLibrary, 120);
+  };
   $('export-all').onclick = async () => {
     const all = await games.all();
     download('squarecast-games.pgn', all.map(pgnOf).join('\n'));

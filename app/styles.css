@@ -156,6 +156,9 @@ button.danger { color: var(--bad); }
 .lede { color: var(--ink-2); font-size: 17px; max-width: 32em; }
 .home-sheet figcaption { margin-top: 8px; color: var(--ink-3); font-size: 14px; line-height: 20px; }
 .home-sheet.mine { cursor: pointer; }
+/* Room for the sheet until it is drawn, so nothing below it jumps. */
+.home-sheet .paper:empty { height: 433px; }
+.home-sheet figcaption { min-height: 20px; }
 
 .faq { margin-top: 16px; border-top: 1px solid var(--rule); }
 .faq details { border-bottom: 1px solid var(--rule); }
@@ -164,6 +167,12 @@ button.danger { color: var(--bad); }
 .faq summary::after { content: ""; flex: none; width: 8px; height: 8px; margin: 0 4px 4px auto; border: solid var(--ink-3); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
 .faq details[open] summary::after { transform: rotate(225deg); margin-bottom: -4px; }
 .faq p { color: var(--ink-2); padding: 0 4px 16px; max-width: 36em; }
+/* Answers open smoothly where the browser can; elsewhere they open at once. */
+@media (prefers-reduced-motion: no-preference) {
+  .faq details { interpolate-size: allow-keywords; }
+  .faq details::details-content { height: 0; overflow: clip; transition: height 200ms var(--ease), content-visibility 200ms allow-discrete; }
+  .faq details[open]::details-content { height: auto; }
+}
 
 .note { background: var(--card); border: 1px solid var(--hair); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
 

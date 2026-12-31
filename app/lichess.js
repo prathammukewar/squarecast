@@ -4,6 +4,9 @@
 
 const HOST = 'https://lichess.org';
 
+// Lichess usually answers within a second. After this long it won't.
+const patience = (ms = 20000) => AbortSignal.timeout(ms);
+
 // Finished games -----------------------------------------------------------
 
 // "Analyze on Lichess": import the PGN as a game and open it. Lichess only
@@ -14,6 +17,7 @@ export async function importGame(pgn) {
     method: 'POST',
     headers: { Accept: 'application/json' },
     body: new URLSearchParams({ pgn }),
+    signal: patience(8000), // someone is looking at an empty page
   });
   if (!res.ok) throw new Error(`Lichess said ${res.status}`);
   const data = await res.json();
@@ -31,6 +35,7 @@ export function analysisUrl(sans) {
 // and points it at the imported game once Lichess answers.
 export async function analyzeOnLichess(pgn, sans) {
   const win = window.open('', '_blank');
+  if (win) win.document.body.textContent = 'Opening the game on Lichess';
   let url;
   try {
     url = await importGame(pgn);
@@ -80,6 +85,7 @@ export async function finishSignIn(search, keep = localStorage) {
   if (q.has('error')) throw new Error('Not signed in.');
   const res = await fetch(`${HOST}/api/token`, {
     method: 'POST',
+    signal: patience(),
     body: new URLSearchParams({
       grant_type: 'authorization_code',
       code: q.get('code'),
@@ -87,6 +93,8 @@ export async function finishSignIn(search, keep = localStorage) {
       redirect_uri: pending.redirect,
       client_id: CLIENT,
     }),
+  }).catch(() => {
+    throw new LichessError('offline', 'No answer from Lichess.');
   });
   if (!res.ok) throw new Error('Lichess did not accept the sign-in. Try again.');
   const { access_token: token } = await res.json();
@@ -95,7 +103,7 @@ export async function finishSignIn(search, keep = localStorage) {
 }
 
 export async function signOut(token) {
-  await fetch(`${HOST}/api/token`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+  await fetch(`${HOST}/api/token`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` }, signal: patience() });
 }
 
 // Broadcasts ---------------------------------------------------------------
@@ -115,7 +123,7 @@ async function ask(token, path, init = {}) {
     res = await fetch(HOST + path, {
       ...init,
       headers: { ...init.headers, Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(20000),
+      signal: patience(),
     });
   } catch {
     throw new LichessError('offline', 'No answer from Lichess.');
@@ -123,10 +131,10 @@ async function ask(token, path, init = {}) {
   if (res.ok) return res;
   if (res.status === 429) throw new LichessError('slow', 'Lichess asked for a break.');
   if (res.status === 401) throw new LichessError('signin', 'Lichess has signed this phone out.');
-  if (res.status >= 500) throw new LichessError('offline', `Lichess has a problem (${res.status}).`);
+  if (res.status >= 500) throw new LichessError('offline', 'Lichess has a problem.');
   if (res.status === 403 || res.status === 404) throw new LichessError('refused', 'This account can\'t write to that round.');
   const said = await res.json().catch(() => null);
-  throw new LichessError('refused', typeof said?.error === 'string' ? said.error : `Lichess said ${res.status}.`);
+  throw new LichessError('refused', typeof said?.error === 'string' ? said.error : 'Lichess did not take the game. Check the round there.');
 }
 
 // Rounds this account may write to, newest first, without finished ones.
